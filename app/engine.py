@@ -1,46 +1,48 @@
 """Sophia paper engine core. Paper only: no exchange client, no credentials, no real orders.
 
-State lives in SQLite (WAL) so a new Engine on the same file recovers pending orders and
-open positions after a restart. All time and price inputs are explicit, so runs are deterministic.
+State lives in the Store (Postgres isolated schema in the pilot, SQLite in tests), so a new Engine
+on the same store recovers pending orders, open positions, trail stage and the journal after a restart.
+All time and price inputs are explicit, so runs are deterministic.
 """
 import hashlib
 import json
 import math
-import sqlite3
 from dataclasses import dataclass
+
+from .store import Store
 
 REAL_ORDERS_ENABLED = False  # hard-coded; there is no code path that places a real order
 
 
 @dataclass(frozen=True)
 class Config:
-    starting_equity: float = 10000.0
-    max_equity_risk: float = 0.04      # risk cap per trade, incl. round-trip fees
-    max_leverage: float = 3.0
+    starting_equity: float = 1000.0
+    max_equity_risk: float = 0.04      # fee-aware planned risk cap, fraction of equity
+    max_leverage: float = 1.0          # notional <= equity
     fee_rate: float = 0.0005           # per side, on notional
-    trail_pct: float = 0.015           # trailing stop distance from best price
-    touch_pct: float = 0.0075          # "touch" tolerance around a Bollinger band
-    cross_pct: float = 0.0035          # close beyond the band by more than this invalidates
-    initial_stop_pct: float = 0.015
+    initial_stop_pct: float = 0.04     # initial stop distance from entry, immutable
+    touch_trail_pct: float = 0.0075    # trailing distance once the opposite BB is touched
+    cross_trail_pct: float = 0.0035    # tighter trailing distance once price crosses beyond the band
     expiry_minutes: int = 240          # pending limit lifetime (one 4H bar)
 
 
 SCHEMA = """
 create table if not exists orders(
-  id integer primary key autoincrement, client_request_id text unique not null,
-  side text not null, limit_price real not null, quantity real not null,
-  initial_stop real not null, target_band real, status text not null,
-  planned_risk real not null, equity_at_request real not null,
-  created_ts real not null, expires_ts real not null, rejection_reason text);
+  id {PK}, client_request_id text unique not null,
+  side text not null, limit_price {REAL} not null, quantity {REAL} not null,
+  initial_stop {REAL} not null, status text not null,
+  planned_risk {REAL} not null, equity_at_request {REAL} not null,
+  created_ts {REAL} not null, expires_ts {REAL} not null, rejection_reason text, signal text);
 create table if not exists positions(
-  id integer primary key autoincrement, order_id integer unique not null,
-  side text not null, entry_price real not null, quantity real not null,
-  initial_stop real not null, current_stop real not null, best_price real not null,
-  status text not null, opened_ts real not null, closed_ts real, exit_price real,
-  exit_reason text, gross_pnl real, fees real, net_pnl real);
+  id {PK}, order_id bigint unique not null,
+  side text not null, entry_price {REAL} not null, quantity {REAL} not null,
+  initial_stop {REAL} not null, current_stop {REAL} not null, best_price {REAL} not null,
+  trail_stage text not null default 'NONE',
+  status text not null, opened_ts {REAL} not null, closed_ts {REAL}, exit_price {REAL},
+  exit_reason text, gross_pnl {REAL}, fees {REAL}, net_pnl {REAL});
 create table if not exists events(
-  id integer primary key autoincrement, ts real, kind text, order_id integer,
-  position_id integer, details text);
+  id {PK}, ts {REAL}, kind text, order_id bigint, position_id bigint, details text);
+create table if not exists meta(k text primary key, v text)
 """
 
 
@@ -50,107 +52,114 @@ def request_id(symbol, side, candle_open_ts):
 
 
 class Engine:
-    def __init__(self, path, cfg=Config()):
+    def __init__(self, target, cfg=Config(), schema="sophia_pilot"):
         self.cfg = cfg
-        self.db = sqlite3.connect(path, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("pragma journal_mode=wal")
-        self.db.executescript(SCHEMA)
+        self.s = Store(target, schema)
+        self.s.ddl(SCHEMA)
 
     def close(self):
-        self.db.close()
+        self.s.close()
 
     # -- helpers
     def _event(self, ts, kind, order_id=None, position_id=None, **d):
-        self.db.execute("insert into events(ts,kind,order_id,position_id,details) values(?,?,?,?,?)",
-                        (ts, kind, order_id, position_id, json.dumps(d, sort_keys=True)))
+        self.s.x("insert into events(ts,kind,order_id,position_id,details) values(?,?,?,?,?)",
+                 (ts, kind, order_id, position_id, json.dumps(d, sort_keys=True)))
 
     def equity(self):
-        n = self.db.execute("select coalesce(sum(net_pnl),0) from positions where status='CLOSED'").fetchone()[0]
+        n = self.s.one("select coalesce(sum(net_pnl),0) as n from positions where status='CLOSED'")["n"]
         return self.cfg.starting_equity + n
 
     def events(self, kind=None):
-        q = "select * from events" + (" where kind=?" if kind else "") + " order by id"
-        return [dict(r) for r in self.db.execute(q, (kind,) if kind else ())]
+        if kind:
+            return self.s.all("select * from events where kind=? order by id", (kind,))
+        return self.s.all("select * from events order by id")
 
     def open_position(self):
-        return self.db.execute("select * from positions where status='OPEN'").fetchone()
+        return self.s.one("select * from positions where status='OPEN'")
 
     def pending_order(self):
-        return self.db.execute("select * from orders where status='PENDING'").fetchone()
+        return self.s.one("select * from orders where status='PENDING'")
+
+    def get_meta(self, k):
+        r = self.s.one("select v from meta where k=?", (k,))
+        return r["v"] if r else None
+
+    def set_meta(self, k, v):
+        self.s.x("insert into meta(k,v) values(?,?) on conflict(k) do update set v=excluded.v", (k, str(v)))
 
     # -- order intake
-    def submit(self, client_request_id, side, limit_price, stop, now, target_band=None, expiry_minutes=None):
+    def submit(self, client_request_id, side, limit_price, stop, now, expiry_minutes=None, signal=None):
         """Idempotent: an existing client_request_id returns the stored order unchanged."""
         c = self.cfg
         if side not in ("LONG", "SHORT"):
             raise ValueError("side")
-        self.db.execute("begin immediate")
+        self.s.begin()
         try:
-            row = self.db.execute("select * from orders where client_request_id=?", (client_request_id,)).fetchone()
+            row = self.s.one("select * from orders where client_request_id=?", (client_request_id,))
             if row:
-                self.db.execute("commit")
+                self.s.commit()
                 return {"order_id": row["id"], "status": row["status"], "idempotent": True}
             eq = self.equity()
             ok = (stop < limit_price) if side == "LONG" else (stop > limit_price)
             if not ok or limit_price <= 0 or stop <= 0:
                 return self._reject(client_request_id, side, limit_price, stop, 0, eq, now, "BAD_STOP_ORIENTATION")
             dist = abs(limit_price - stop)
-            fee_per_unit = (limit_price + stop) * c.fee_rate     # round trip at entry and stop
+            fee_per_unit = (limit_price + stop) * c.fee_rate     # entry and stop-exit fees
             qty = math.floor(min(eq * c.max_equity_risk / (dist + fee_per_unit),
                                  eq * c.max_leverage / limit_price) * 1e6) / 1e6
-            risk = dist * qty + fee_per_unit * qty
-            if qty <= 0 or risk > eq * c.max_equity_risk + 1e-9:
+            risk = (dist + fee_per_unit) * qty
+            if qty <= 0 or eq <= 0 or risk > eq * c.max_equity_risk + 1e-9 or qty * limit_price > eq * c.max_leverage + 1e-9:
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "RISK_CAP")
             if self.open_position() or self.pending_order():
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "POSITION_OR_PENDING_EXISTS")
             exp = now + 60 * (expiry_minutes or c.expiry_minutes)
-            cur = self.db.execute(
-                "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,target_band,status,"
-                "planned_risk,equity_at_request,created_ts,expires_ts) values(?,?,?,?,?,?,'PENDING',?,?,?,?)",
-                (client_request_id, side, limit_price, qty, stop, target_band, risk, eq, now, exp))
-            self._event(now, "ORDER_PENDING", cur.lastrowid, qty=qty, risk=risk)
-            self.db.execute("commit")
-            return {"order_id": cur.lastrowid, "status": "PENDING", "quantity": qty, "planned_risk": risk}
+            oid = self.s.one(
+                "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,status,"
+                "planned_risk,equity_at_request,created_ts,expires_ts,signal) values(?,?,?,?,?,'PENDING',?,?,?,?,?) returning id",
+                (client_request_id, side, limit_price, qty, stop, risk, eq, now, exp,
+                 json.dumps(signal, sort_keys=True) if signal else None))["id"]
+            self._event(now, "ORDER_PENDING", oid, qty=qty, risk=risk)
+            self.s.commit()
+            return {"order_id": oid, "status": "PENDING", "quantity": qty, "planned_risk": risk}
         except Exception:
-            self.db.execute("rollback")
+            self.s.rollback()
             raise
 
     def _reject(self, cid, side, lp, stop, qty, eq, now, reason):
-        cur = self.db.execute(
+        oid = self.s.one(
             "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,status,planned_risk,"
-            "equity_at_request,created_ts,expires_ts,rejection_reason) values(?,?,?,?,?,'REJECTED',0,?,?,?,?)",
-            (cid, side, lp, qty, stop, eq, now, now, reason))
-        self._event(now, "ORDER_REJECTED", cur.lastrowid, reason=reason)
-        self.db.execute("commit")
-        return {"order_id": cur.lastrowid, "status": "REJECTED", "reason": reason}
+            "equity_at_request,created_ts,expires_ts,rejection_reason) values(?,?,?,?,?,'REJECTED',0,?,?,?,?) returning id",
+            (cid, side, lp, qty, stop, eq, now, now, reason))["id"]
+        self._event(now, "ORDER_REJECTED", oid, reason=reason)
+        self.s.commit()
+        return {"order_id": oid, "status": "REJECTED", "reason": reason}
 
     # -- monitoring: one tick = expiry, fill, then the position monitor on the SAME price
     def tick(self, price, now, upper_band=None, lower_band=None):
         out = {"expired": 0, "filled": 0, "closed": 0, "stop_moved": 0}
-        self.db.execute("begin immediate")
+        self.s.begin()
         try:
             o = self.pending_order()
             if o:
                 if now >= o["expires_ts"]:
-                    self.db.execute("update orders set status='EXPIRED' where id=?", (o["id"],))
+                    self.s.x("update orders set status='EXPIRED' where id=?", (o["id"],))
                     self._event(now, "ORDER_EXPIRED", o["id"]); out["expired"] += 1
                 elif (price <= o["limit_price"]) if o["side"] == "LONG" else (price >= o["limit_price"]):
-                    fill = o["limit_price"]  # limit fills at limit, never at a better-than-limit price
-                    # initial stop is already on the position at fill time: no unprotected window
-                    cur = self.db.execute(
+                    fill = o["limit_price"]  # limit fills at limit, never better
+                    # initial stop is on the position at fill time: no unprotected window
+                    pid = self.s.one(
                         "insert into positions(order_id,side,entry_price,quantity,initial_stop,current_stop,"
-                        "best_price,status,opened_ts) values(?,?,?,?,?,?,?,'OPEN',?)",
-                        (o["id"], o["side"], fill, o["quantity"], o["initial_stop"], o["initial_stop"], fill, now))
-                    self.db.execute("update orders set status='FILLED' where id=?", (o["id"],))
-                    self._event(now, "ORDER_FILLED", o["id"], cur.lastrowid, price=fill)
+                        "best_price,status,opened_ts) values(?,?,?,?,?,?,?,'OPEN',?) returning id",
+                        (o["id"], o["side"], fill, o["quantity"], o["initial_stop"], o["initial_stop"], fill, now))["id"]
+                    self.s.x("update orders set status='FILLED' where id=?", (o["id"],))
+                    self._event(now, "ORDER_FILLED", o["id"], pid, price=fill)
                     out["filled"] += 1
             p = self.open_position()
             if p:
                 self._monitor(p, price, now, upper_band, lower_band, out)
-            self.db.execute("commit")
+            self.s.commit()
         except Exception:
-            self.db.execute("rollback")
+            self.s.rollback()
             raise
         return out
 
@@ -159,42 +168,40 @@ class Engine:
         stop = p["current_stop"]
         if (price <= stop) if long else (price >= stop):
             return self._close(p, price, now, "STOP", out)
-        opp = upper if long else lower
-        if opp is not None and ((price >= opp * (1 - c.touch_pct)) if long else (price <= opp * (1 + c.touch_pct))):
-            return self._close(p, price, now, "OPPOSITE_BB_TOUCH", out)
         best = max(p["best_price"], price) if long else min(p["best_price"], price)
-        trail = best * (1 - c.trail_pct) if long else best * (1 + c.trail_pct)
-        new = max(stop, trail) if long else min(stop, trail)   # tighten only; never loosen
+        stage = p["trail_stage"]
+        opp = upper if long else lower
+        if opp is not None:
+            touched = price >= opp if long else price <= opp
+            crossed = price > opp if long else price < opp
+            if crossed and stage != "CROSSED":
+                stage = "CROSSED"      # latches; never reverts
+            elif touched and stage == "NONE":
+                stage = "TOUCHED"
+            if stage != p["trail_stage"]:
+                self._event(now, "TRAIL_STAGE", p["order_id"], p["id"], frm=p["trail_stage"], to=stage, price=price, band=opp)
+        new = stop
+        if stage != "NONE":
+            d = c.cross_trail_pct if stage == "CROSSED" else c.touch_trail_pct
+            trail = best * (1 - d) if long else best * (1 + d)
+            new = max(stop, trail) if long else min(stop, trail)   # tighten only; never loosen
         if new != stop:
             out["stop_moved"] += 1
-            self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new)
-        self.db.execute("update positions set best_price=?,current_stop=? where id=?", (best, new, p["id"]))
+            self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new, stage=stage)
+        self.s.x("update positions set best_price=?,current_stop=?,trail_stage=? where id=?", (best, new, stage, p["id"]))
 
     def _close(self, p, price, now, reason, out):
         sign = 1 if p["side"] == "LONG" else -1
         gross = sign * (price - p["entry_price"]) * p["quantity"]
         fees = (p["entry_price"] + price) * p["quantity"] * self.cfg.fee_rate
-        self.db.execute("update positions set status='CLOSED',closed_ts=?,exit_price=?,exit_reason=?,"
-                        "gross_pnl=?,fees=?,net_pnl=? where id=?",
-                        (now, price, reason, gross, fees, gross - fees, p["id"]))
+        reason = "TRAILING_STOP" if reason == "STOP" and p["current_stop"] != p["initial_stop"] else reason
+        self.s.x("update positions set status='CLOSED',closed_ts=?,exit_price=?,exit_reason=?,"
+                 "gross_pnl=?,fees=?,net_pnl=? where id=?", (now, price, reason, gross, fees, gross - fees, p["id"]))
         self._event(now, "POSITION_CLOSED", p["order_id"], p["id"], reason=reason, net=gross - fees)
         out["closed"] += 1
 
-    def cancel_pending_on_cross(self, close_price, upper_band, lower_band, now):
-        """A 4H close beyond the entry band by more than cross_pct invalidates the pending signal."""
-        o = self.pending_order()
-        if not o:
-            return False
-        c = self.cfg
-        crossed = (close_price < lower_band * (1 - c.cross_pct)) if o["side"] == "LONG" \
-            else (close_price > upper_band * (1 + c.cross_pct))
-        if crossed:
-            self.db.execute("update orders set status='CANCELLED',rejection_reason='BAND_CROSSED' where id=?", (o["id"],))
-            self._event(now, "ORDER_CANCELLED_CROSS", o["id"], close=close_price)
-        return crossed
-
     def journal(self):
-        return [dict(r) for r in self.db.execute(
-            "select p.id,p.side,p.entry_price,p.exit_price,p.quantity,p.initial_stop,p.current_stop,"
+        return self.s.all(
+            "select p.id,p.side,p.entry_price,p.exit_price,p.quantity,p.initial_stop,p.current_stop,p.trail_stage,"
             "p.exit_reason,p.gross_pnl,p.fees,p.net_pnl,p.opened_ts,p.closed_ts,o.client_request_id "
-            "from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.id")]
+            "from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.id")

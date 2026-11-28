@@ -1,4 +1,4 @@
-"""Sophia Cloud v0.5: private read-only journal; trading fails closed."""
+"""Sophia Cloud v0.6: private read-only journal; trading fails closed."""
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -10,14 +10,26 @@ import ssl
 
 from fastapi import FastAPI, Header, HTTPException
 
-if os.getenv('SOPHIA_ENGINE_MODE', 'MONITOR_ONLY') != 'MONITOR_ONLY':
-    raise RuntimeError('This version only supports MONITOR_ONLY')
+MODE = os.getenv('SOPHIA_ENGINE_MODE', 'MONITOR_ONLY')
+if MODE not in ('MONITOR_ONLY', 'PAPER_PILOT'):
+    raise RuntimeError('Unsupported SOPHIA_ENGINE_MODE')
+if os.getenv('SOPHIA_REAL_ORDERS_ENABLED', 'false').lower() in ('1', 'true', 'yes'):
+    raise RuntimeError('Real orders are not supported')
+PILOT = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global PILOT
+    if MODE == 'PAPER_PILOT' and os.getenv('SOPHIA_PAPER_ORDERS_ENABLED', 'false').lower() == 'true':
+        import threading
+        from .pilot import Pilot
+        PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'))
+        threading.Thread(target=PILOT.run, daemon=True, name='paper-pilot').start()
     yield
+    if PILOT:
+        PILOT.stop()
 
-app = FastAPI(title='Sophia Cloud Journal API', version='0.5.0', lifespan=lifespan,
+app = FastAPI(title='Sophia Cloud Journal API', version='0.6.0', lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 def connect():
@@ -73,14 +85,16 @@ def as_number(x):
 
 @app.get('/health')
 def health():
-    return {'status': 'ok', 'engine_mode': 'MONITOR_ONLY', 'paper_orders_enabled': False,
-            'real_orders_enabled': False, 'stop_manager_enabled': False,
+    ps = PILOT.state if PILOT else None
+    return {'status': 'ok', 'engine_mode': MODE, 'paper_orders_enabled': PILOT is not None,
+            'real_orders_enabled': False, 'stop_manager_enabled': PILOT is not None,
+            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'error', 'ticks', 'recovered', 'data_source')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
 
 @app.get('/api/engine/status')
 def status():
-    return {'name': 'Sophia Trading Engine', 'version': '0.5.0', 'state': 'MONITOR_ONLY',
-            'paper_orders_enabled': False, 'real_orders_enabled': False,
+    return {'name': 'Sophia Trading Engine', 'version': '0.6.0', 'state': MODE,
+            'paper_orders_enabled': PILOT is not None, 'real_orders_enabled': False,
             'database': db_check(),
             'journal_api': 'AUTH_REQUIRED',
             'safety_gates': {'four_percent_equity_risk': 'NOT_ENABLED',
@@ -118,6 +132,13 @@ def overview(authorization: str | None = Header(default=None)):
             'trade_17_invalid_fill_not_reconciled': True,
             'equity': None, 'net_pnl': None}
 
+@app.get('/api/pilot')
+def pilot_status(authorization: str | None = Header(default=None)):
+    private_access(authorization)
+    if not PILOT:
+        raise HTTPException(status_code=404, detail='Pilot not running')
+    return PILOT.snapshot()
+
 @app.post('/api/orders')
 def orders():
     raise HTTPException(status_code=503, detail='Paper orders disabled')
@@ -128,4 +149,4 @@ def stops(position_id: str):
 
 @app.get('/')
 def root():
-    return {'service': 'Sophia Trading Engine', 'mode': 'MONITOR_ONLY', 'health': '/health'}
+    return {'service': 'Sophia Trading Engine', 'mode': MODE, 'health': '/health'}
