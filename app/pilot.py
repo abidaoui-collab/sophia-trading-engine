@@ -62,7 +62,7 @@ class Pilot:
         self.engine.set_meta("heartbeat", now)
         self.state.update(state="RUNNING", last_tick_at=now, last_price=price, error=None,
                           ticks=self.state["ticks"] + 1, last_tick=out, bb_upper=up, bb_lower=lo)
-        print(json.dumps({'event': 'PILOT_TICK', 'price': price, 'out': out, 'bb': [round(lo, 2), round(up, 2)],
+        print(json.dumps({'message': f'PILOT_TICK price={price} {out}', 'event': 'PILOT_TICK', 'price': price, 'out': out, 'bb': [round(lo, 2), round(up, 2)],
                           'recovered': self.state['recovered']}), flush=True)
         return out
 
@@ -71,7 +71,7 @@ class Pilot:
             try:
                 self.step()
             except Exception as exc:                      # fail closed: keep API up, retry, never trade blind
-                print(json.dumps({'event': 'PILOT_ERROR', 'error': f'{type(exc).__name__}: {str(exc)[:160]}'}), flush=True)
+                print(json.dumps({'message': f'PILOT_ERROR {type(exc).__name__}: {str(exc)[:160]}', 'level': 'error', 'event': 'PILOT_ERROR', 'error': f'{type(exc).__name__}: {str(exc)[:160]}'}), flush=True)
                 self.state.update(state="DEGRADED", error=f"{type(exc).__name__}: {str(exc)[:160]}")
                 try:
                     if self.engine:
