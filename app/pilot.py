@@ -33,8 +33,9 @@ def fetch_closed_4h(symbol=SYMBOL, limit=120, now_ms=None):
 
 
 class Pilot:
-    def __init__(self, target, schema, interval=15, price_fn=fetch_price, candles_fn=fetch_closed_4h, clock=time.time):
+    def __init__(self, target, schema, interval=15, cfg=None, price_fn=fetch_price, candles_fn=fetch_closed_4h, clock=time.time):
         self.target, self.schema, self.interval = target, schema, interval
+        self.cfg = cfg or Config(expiry_minutes=int(os.getenv('SOPHIA_PENDING_EXPIRY_MINUTES', '30')))
         self.price_fn, self.candles_fn, self.clock = price_fn, candles_fn, clock
         self.engine = None
         self.state = {"state": "STARTING", "last_tick_at": None, "last_price": None, "error": None,
@@ -42,7 +43,7 @@ class Pilot:
         self._stop = threading.Event()
 
     def start_engine(self):
-        self.engine = Engine(self.target, Config(), self.schema)
+        self.engine = Engine(self.target, self.cfg, self.schema)
         pos, pend = self.engine.open_position(), self.engine.pending_order()
         self.state["recovered"] = {"open_position": bool(pos), "pending_order": bool(pend),
                                    "closed_trades": len(self.engine.journal())}
