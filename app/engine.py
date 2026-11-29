@@ -29,6 +29,8 @@ class Config:
     cross_trail_pct: float = 0.0035    # tighter trailing distance once price crosses beyond the band
     expiry_minutes: int = 30           # pending limit lifetime; one of EXPIRY_CHOICES
 
+    cooldown_seconds: int = 0  # Historical standalone simulations; live Pilot sets 30 minutes.
+
     def __post_init__(self):
         if self.expiry_minutes not in EXPIRY_CHOICES:
             raise ValueError(f"expiry_minutes must be one of {EXPIRY_CHOICES}")
@@ -88,6 +90,12 @@ class Engine:
     def pending_order(self):
         return self.s.one("select * from orders where status='PENDING'")
 
+    def cooldown_until(self):
+        if not self.cfg.cooldown_seconds:
+            return 0
+        last = self.s.one("select max(closed_ts) as ts from positions where status='CLOSED'")["ts"]
+        return last + self.cfg.cooldown_seconds if last is not None else 0
+
     def get_meta(self, k):
         r = self.s.one("select v from meta where k=?", (k,))
         return r["v"] if r else None
@@ -120,7 +128,9 @@ class Engine:
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "RISK_CAP")
             if self.open_position() or self.pending_order():
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "POSITION_OR_PENDING_EXISTS")
-            em = expiry_minutes or c.expiry_minutes
+            if now < self.cooldown_until():
+                return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "COOLDOWN")
+            em = c.expiry_minutes if expiry_minutes is None else expiry_minutes
             if em not in EXPIRY_CHOICES:
                 raise ValueError(f"expiry_minutes must be one of {EXPIRY_CHOICES}")
             exp = now + 60 * em
@@ -173,6 +183,23 @@ class Engine:
             self.s.rollback()
             raise
         return out
+
+    def emergency_close(self, position_id, price, now):
+        """The position ID is the idempotency key: never close a successor position."""
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError('No valid mark')
+        self.s.begin()
+        try:
+            p = self.s.one('select * from positions where id=?', (position_id,))
+            if not p:
+                raise LookupError('Position not found')
+            if p['status'] == 'OPEN':
+                self._close(p, price, now, 'EMERGENCY_CLOSE', {'closed': 0})
+            self.s.commit()
+            return {'position_id': position_id, 'status': 'CLOSED', 'idempotent': p['status'] != 'OPEN'}
+        except Exception:
+            self.s.rollback()
+            raise
 
     def _monitor(self, p, price, now, upper, lower, out):
         c, long = self.cfg, p["side"] == "LONG"

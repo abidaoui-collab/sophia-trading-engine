@@ -96,7 +96,17 @@ def evaluate(candles, p=Params(), detail=False):
     ind = {"rsi_setup": r_s, "rsi_confirm": r_c, "rsi_sma_setup": m_s, "rsi_sma_confirm": m_c,
            "bb_upper_setup": up_s, "bb_lower_setup": lo_s}
     if detail:
-        return {"LONG": long_g, "SHORT": short_g, "indicators": ind}
+        # Seven visible checks, identical in aggregate to the five historical predicates.
+        checks = {}
+        for side, g in (("LONG", long_g), ("SHORT", short_g)):
+            long = side == "LONG"
+            checks[side] = {"Band touch": g["bb_touch"], "RSI threshold": g["rsi_threshold"],
+                            "RSI reversal": r3[0] < r3[1] < r3[2] if long else r3[0] > r3[1] > r3[2],
+                            "RSI average reversal": m3[0] < m3[1] < m3[2] if long else m3[0] > m3[1] > m3[2],
+                            "Setup wick": g["hammer"],
+                            "Confirmation direction": c['close'] > c['open'] if long else c['close'] < c['open'],
+                            "Setup breakout": c['close'] > s['high'] if long else c['close'] < s['low']}
+        return {"LONG": long_g, "SHORT": short_g, "checks": checks, "indicators": ind}
     for side, g in (("LONG", long_g), ("SHORT", short_g)):
         if all(g.values()):
             return {"side": side, "gates": g, "entry": c["close"], "indicators": ind}

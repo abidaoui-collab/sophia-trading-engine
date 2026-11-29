@@ -17,7 +17,7 @@ MAX_PATH = 500
 class FeedCore:
     def __init__(self, stale_after=15.0, clock=time.time, dedupe_size=5000):
         self.stale_after, self.clock = stale_after, clock
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.last_price = None
         self.last_msg_at = None
         self.connected = False

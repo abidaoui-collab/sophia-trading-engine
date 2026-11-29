@@ -22,6 +22,8 @@ ACCEPTANCE = None
 async def lifespan(app: FastAPI):
     global PILOT
     if MODE == 'PAPER_PILOT' and os.getenv('SOPHIA_PAPER_ORDERS_ENABLED', 'false').lower() == 'true':
+        if not os.getenv('SOPHIA_DATABASE_URL', '').startswith(('postgresql://', 'postgres://')):
+            raise RuntimeError('Paper pilot requires persistent Postgres storage')
         import threading
         from .pilot import Pilot
         from .feed import FeedCore
@@ -36,7 +38,7 @@ async def lifespan(app: FastAPI):
                 try:
                     ACCEPTANCE = run_boot_acceptance(os.getenv('SOPHIA_DATABASE_URL', ''))
                 except Exception as exc:
-                    ACCEPTANCE = {'error': f'{type(exc).__name__}: {str(exc)[:160]}'}
+                    ACCEPTANCE = {'error': type(exc).__name__}
                 print(json.dumps({'message': 'ACCEPTANCE_RESULT ' + json.dumps(ACCEPTANCE, default=str), 'event': 'ACCEPTANCE_RESULT'}), flush=True)
             threading.Thread(target=_accept, daemon=True, name='acceptance').start()
     yield
@@ -45,6 +47,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title='Sophia Cloud Journal API', version='0.6.0', lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+
+from .dashboard import dashboard_router
+app.include_router(dashboard_router(lambda: PILOT))
 
 def connect():
     import psycopg
@@ -86,7 +91,7 @@ def private_access(authorization: str | None):
     if not token or len(token) < 32:
         raise HTTPException(status_code=503, detail='Private API not configured')
     provided = authorization[7:] if authorization and authorization.startswith('Bearer ') else ''
-    if not hmac.compare_digest(provided, token):
+    if not hmac.compare_digest(provided.encode(), token.encode()):
         raise HTTPException(status_code=401, detail='Unauthorized')
 
 def as_number(x):
@@ -103,7 +108,7 @@ def health():
     return {'status': 'ok', 'engine_mode': MODE, 'paper_orders_enabled': PILOT is not None,
             'real_orders_enabled': False, 'stop_manager_enabled': PILOT is not None,
             'acceptance': ({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a in ('passed', 'total', 'schema')}) for k, v in ACCEPTANCE.items()} if ACCEPTANCE else None),
-            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'error', 'ticks', 'recovered', 'data_source', 'feed_mode', 'feed')} if ps else None),
+            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'ticks', 'recovered', 'feed_mode', 'feed')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
 
 @app.get('/api/engine/status')
@@ -112,9 +117,9 @@ def status():
             'paper_orders_enabled': PILOT is not None, 'real_orders_enabled': False,
             'database': db_check(),
             'journal_api': 'AUTH_REQUIRED',
-            'safety_gates': {'four_percent_equity_risk': 'NOT_ENABLED',
-                             'seven_gateways': 'NOT_ENABLED', 'cooldown': 'NOT_ENABLED',
-                             'durable_stops': 'NOT_ENABLED', 'reconciliation': 'NOT_ENABLED'}}
+            'safety_gates': {**{k: 'PAPER_PILOT' if PILOT else 'NOT_ENABLED' for k in
+                                 ('four_percent_equity_risk', 'seven_gateways', 'cooldown', 'durable_stops')},
+                             'reconciliation': 'NOT_ENABLED'}}
 
 @app.get('/api/journal')
 def journal(authorization: str | None = Header(default=None)):
@@ -155,13 +160,18 @@ def pilot_status(authorization: str | None = Header(default=None)):
     return PILOT.snapshot()
 
 @app.post('/api/orders')
-def orders():
+def orders(authorization: str | None = Header(default=None)):
+    private_access(authorization)
     raise HTTPException(status_code=503, detail='Paper orders disabled')
 
 @app.post('/api/positions/{position_id}/stop')
-def stops(position_id: str):
+def stops(position_id: str, authorization: str | None = Header(default=None)):
+    private_access(authorization)
     raise HTTPException(status_code=503, detail='Stop management disabled')
 
 @app.get('/')
 def root():
+    if MODE == 'PAPER_PILOT':
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse('/dashboard')
     return {'service': 'Sophia Trading Engine', 'mode': MODE, 'health': '/health'}

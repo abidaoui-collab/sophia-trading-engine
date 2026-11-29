@@ -15,7 +15,7 @@ class Store:
                                       options=f"-c search_path={schema}")
             self.db.execute(f'create schema if not exists "{schema}"')
         else:
-            self.db = sqlite3.connect(target, isolation_level=None)
+            self.db = sqlite3.connect(target, isolation_level=None, check_same_thread=False)
             self.db.row_factory = sqlite3.Row
             self.db.execute("pragma journal_mode=wal")
 
