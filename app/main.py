@@ -24,7 +24,9 @@ async def lifespan(app: FastAPI):
     if MODE == 'PAPER_PILOT' and os.getenv('SOPHIA_PAPER_ORDERS_ENABLED', 'false').lower() == 'true':
         import threading
         from .pilot import Pilot
-        PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'))
+        from .feed import FeedCore
+        feed = FeedCore(stale_after=float(os.getenv('SOPHIA_FEED_STALE_SECONDS', '15'))) if os.getenv('SOPHIA_FEED_MODE', 'ws') == 'ws' else None
+        PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'), feed=feed)
         threading.Thread(target=PILOT.run, daemon=True, name='paper-pilot').start()
         if os.getenv('SOPHIA_ACCEPTANCE', '') == 'run':
             def _accept():
@@ -101,7 +103,7 @@ def health():
     return {'status': 'ok', 'engine_mode': MODE, 'paper_orders_enabled': PILOT is not None,
             'real_orders_enabled': False, 'stop_manager_enabled': PILOT is not None,
             'acceptance': ({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a in ('passed', 'total', 'schema')}) for k, v in ACCEPTANCE.items()} if ACCEPTANCE else None),
-            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'error', 'ticks', 'recovered', 'data_source')} if ps else None),
+            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'error', 'ticks', 'recovered', 'data_source', 'feed_mode', 'feed')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
 
 @app.get('/api/engine/status')

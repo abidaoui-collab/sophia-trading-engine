@@ -179,8 +179,14 @@ class PilotRuntime(Base):
 
     def test_pilot_fails_closed_without_data(self):
         self.e.close()
-        p = Pilot(self.target, self.schema, price_fn=lambda: (_ for _ in ()).throw(OSError("down")), candles_fn=lambda: [])
-        with self.assertRaises(OSError): p.step()
+        p = Pilot(self.target, self.schema, price_fn=lambda: 1.0, candles_fn=lambda: [], clock=lambda: T0)
+        self.assertIsNone(p.step())                                  # no band reference: does not act
+        self.assertEqual(p.state["state"], "BAND_REFERENCE_STALE"); p.engine.close()
+        cs = long_setup_candles()
+        p = Pilot(self.target, self.schema, price_fn=lambda: (_ for _ in ()).throw(OSError("down")),
+                  candles_fn=lambda: cs, clock=lambda: T0 + 62 * 14400 + 5)
+        with self.assertRaises(OSError): p.step()                    # price source down: raises, run() degrades
+        p.engine.close()
         self.e = Engine(self.target, Config(), self.schema)
 
 
