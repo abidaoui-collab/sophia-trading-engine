@@ -14,6 +14,9 @@ from .store import Store
 REAL_ORDERS_ENABLED = False  # hard-coded; there is no code path that places a real order
 
 
+EXPIRY_CHOICES = (5, 15, 30, 60, 90)
+
+
 @dataclass(frozen=True)
 class Config:
     starting_equity: float = 1000.0
@@ -21,9 +24,14 @@ class Config:
     max_leverage: float = 1.0          # notional <= equity
     fee_rate: float = 0.0005           # per side, on notional
     initial_stop_pct: float = 0.04     # initial stop distance from entry, immutable
+    trail_pct: float = 0.015           # default trailing distance from the best price (tightens only)
     touch_trail_pct: float = 0.0075    # trailing distance once the opposite BB is touched
     cross_trail_pct: float = 0.0035    # tighter trailing distance once price crosses beyond the band
-    expiry_minutes: int = 240          # pending limit lifetime (one 4H bar)
+    expiry_minutes: int = 30           # pending limit lifetime; one of EXPIRY_CHOICES
+
+    def __post_init__(self):
+        if self.expiry_minutes not in EXPIRY_CHOICES:
+            raise ValueError(f"expiry_minutes must be one of {EXPIRY_CHOICES}")
 
 
 SCHEMA = """
@@ -112,7 +120,10 @@ class Engine:
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "RISK_CAP")
             if self.open_position() or self.pending_order():
                 return self._reject(client_request_id, side, limit_price, stop, qty, eq, now, "POSITION_OR_PENDING_EXISTS")
-            exp = now + 60 * (expiry_minutes or c.expiry_minutes)
+            em = expiry_minutes or c.expiry_minutes
+            if em not in EXPIRY_CHOICES:
+                raise ValueError(f"expiry_minutes must be one of {EXPIRY_CHOICES}")
+            exp = now + 60 * em
             oid = self.s.one(
                 "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,status,"
                 "planned_risk,equity_at_request,created_ts,expires_ts,signal) values(?,?,?,?,?,'PENDING',?,?,?,?,?) returning id",
@@ -180,11 +191,9 @@ class Engine:
                 stage = "TOUCHED"
             if stage != p["trail_stage"]:
                 self._event(now, "TRAIL_STAGE", p["order_id"], p["id"], frm=p["trail_stage"], to=stage, price=price, band=opp)
-        new = stop
-        if stage != "NONE":
-            d = c.cross_trail_pct if stage == "CROSSED" else c.touch_trail_pct
-            trail = best * (1 - d) if long else best * (1 + d)
-            new = max(stop, trail) if long else min(stop, trail)   # tighten only; never loosen
+        d = {"NONE": c.trail_pct, "TOUCHED": c.touch_trail_pct, "CROSSED": c.cross_trail_pct}[stage]
+        trail = best * (1 - d) if long else best * (1 + d)
+        new = max(stop, trail) if long else min(stop, trail)       # tighten only; never loosen
         if new != stop:
             out["stop_moved"] += 1
             self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new, stage=stage)

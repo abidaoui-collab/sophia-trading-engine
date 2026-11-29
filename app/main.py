@@ -16,6 +16,7 @@ if MODE not in ('MONITOR_ONLY', 'PAPER_PILOT'):
 if os.getenv('SOPHIA_REAL_ORDERS_ENABLED', 'false').lower() in ('1', 'true', 'yes'):
     raise RuntimeError('Real orders are not supported')
 PILOT = None
+ACCEPTANCE = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -25,6 +26,17 @@ async def lifespan(app: FastAPI):
         from .pilot import Pilot
         PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'))
         threading.Thread(target=PILOT.run, daemon=True, name='paper-pilot').start()
+        if os.getenv('SOPHIA_ACCEPTANCE', '') == 'run':
+            def _accept():
+                global ACCEPTANCE
+                import json
+                from .acceptance import run_boot_acceptance
+                try:
+                    ACCEPTANCE = run_boot_acceptance(os.getenv('SOPHIA_DATABASE_URL', ''))
+                except Exception as exc:
+                    ACCEPTANCE = {'error': f'{type(exc).__name__}: {str(exc)[:160]}'}
+                print(json.dumps({'message': 'ACCEPTANCE_RESULT ' + json.dumps(ACCEPTANCE, default=str), 'event': 'ACCEPTANCE_RESULT'}), flush=True)
+            threading.Thread(target=_accept, daemon=True, name='acceptance').start()
     yield
     if PILOT:
         PILOT.stop()
@@ -88,6 +100,7 @@ def health():
     ps = PILOT.state if PILOT else None
     return {'status': 'ok', 'engine_mode': MODE, 'paper_orders_enabled': PILOT is not None,
             'real_orders_enabled': False, 'stop_manager_enabled': PILOT is not None,
+            'acceptance': ({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a in ('passed', 'total', 'schema')}) for k, v in ACCEPTANCE.items()} if ACCEPTANCE else None),
             'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'error', 'ticks', 'recovered', 'data_source')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
 

@@ -13,8 +13,9 @@ class Params:
     rsi_sma_len: int = 14
     bb_len: int = 20
     bb_k: float = 2.0
-    rsi_long_max: float = 30.0    # setup candle RSI must be at or below this (oversold)
-    rsi_short_min: float = 70.0   # setup candle RSI must be at or above this (overbought)
+    rsi_long_max: float = 30.0    # RSI at or below this (oversold) ...
+    rsi_short_min: float = 70.0   # ... or at or above this (overbought) ...
+    rsi_lookback: int = 5         # ... in at least one of the last N completed candles (incl. confirmation)
     wick_to_body: float = 2.0     # hammer: long wick >= 2x body, opposite wick <= body
 
 
@@ -76,18 +77,20 @@ def evaluate(candles, p=Params(), detail=False):
     rsi = rsi_series(closes, p.rsi_len)
     rsi_sma = sma_series(rsi, p.rsi_sma_len)
     s, c = candles[-2], candles[-1]
-    r_s, r_c, m_s, m_c = rsi[-2], rsi[-1], rsi_sma[-2], rsi_sma[-1]
-    if None in (r_s, r_c, m_s, m_c):
+    r3, m3 = rsi[-3:], rsi_sma[-3:]
+    if None in r3 or None in m3:
         return None
+    r_s, r_c, m_s, m_c = r3[1], r3[2], m3[1], m3[2]
+    recent = [v for v in rsi[-max(1, p.rsi_lookback):] if v is not None]
     up_s, _, lo_s = bands_at(closes, len(closes) - 2, p.bb_len, p.bb_k)
     long_g = {
-        "bb_touch": s["low"] <= lo_s, "rsi_threshold": r_s <= p.rsi_long_max,
-        "rsi_reversal": r_s <= m_s and r_c > m_c and r_c > r_s,
+        "bb_touch": s["low"] <= lo_s, "rsi_threshold": any(v <= p.rsi_long_max for v in recent),
+        "rsi_reversal": r3[0] < r3[1] < r3[2] and m3[0] < m3[1] < m3[2],   # two successive rises, both lines
         "hammer": is_hammer(s, p, True),
         "confirmation": c["close"] > c["open"] and c["close"] > s["high"]}
     short_g = {
-        "bb_touch": s["high"] >= up_s, "rsi_threshold": r_s >= p.rsi_short_min,
-        "rsi_reversal": r_s >= m_s and r_c < m_c and r_c < r_s,
+        "bb_touch": s["high"] >= up_s, "rsi_threshold": any(v >= p.rsi_short_min for v in recent),
+        "rsi_reversal": r3[0] > r3[1] > r3[2] and m3[0] > m3[1] > m3[2],   # two successive falls, both lines
         "hammer": is_hammer(s, p, False),
         "confirmation": c["close"] < c["open"] and c["close"] < s["low"]}
     ind = {"rsi_setup": r_s, "rsi_confirm": r_c, "rsi_sma_setup": m_s, "rsi_sma_confirm": m_c,

@@ -45,69 +45,42 @@ class Lifecycle(Base):
         r = self.e.submit("A", "LONG", 100.0, 99.9, T0)
         self.assertLessEqual(r["quantity"] * 100.0, 1000.0 + 1e-9)
 
-    def test_long_lifecycle_touch_then_cross_trail(self):
-        q = self.e.submit("L1", "LONG", 100.0, 96.0, T0)["quantity"]
-        UP, LO = 110.0, 90.0
-        self.assertEqual(self.e.tick(100.5, T0 + 60, UP, LO)["filled"], 0)
-        self.assertEqual(self.e.tick(100.0, T0 + 120, UP, LO)["filled"], 1)
-        p = self.e.open_position(); self.assertEqual((p["initial_stop"], p["current_stop"], p["trail_stage"]), (96.0, 96.0, "NONE"))
-        self.e.tick(109.9, T0 + 180, UP, LO)
-        p = self.e.open_position(); self.assertEqual((p["current_stop"], p["trail_stage"]), (96.0, "NONE"))   # no trail before touch
-        self.e.tick(110.0, T0 + 240, UP, LO)                               # touch -> 0.75%
-        p = self.e.open_position(); self.assertEqual(p["trail_stage"], "TOUCHED"); self.assertAlmostEqual(p["current_stop"], 110 * 0.9925)
-        self.e.tick(109.5, T0 + 300, UP, LO)                               # pullback: no loosen, stage latched
-        p = self.e.open_position(); self.assertEqual(p["trail_stage"], "TOUCHED"); self.assertAlmostEqual(p["current_stop"], 110 * 0.9925)
-        self.e.tick(110.5, T0 + 360, UP, LO)                               # cross -> 0.35%
-        p = self.e.open_position(); self.assertEqual(p["trail_stage"], "CROSSED"); self.assertAlmostEqual(p["current_stop"], 110.5 * 0.9965)
-        self.e.tick(112.0, T0 + 420, UP, LO)
-        self.assertAlmostEqual(self.e.open_position()["current_stop"], 112 * 0.9965)
-        self.assertEqual(self.e.open_position()["initial_stop"], 96.0)     # immutable
-        self.assertEqual(self.e.tick(111.6, T0 + 480, UP, LO)["closed"], 1)
-        j = self.e.journal()[0]
-        gross = 11.6 * q; fees = (100 + 111.6) * q * 0.0005
-        self.assertEqual(j["exit_reason"], "TRAILING_STOP")
-        self.assertAlmostEqual(j["net_pnl"], gross - fees); self.assertAlmostEqual(j["fees"], fees)
-        self.assertAlmostEqual(self.e.equity(), 1000 + gross - fees)
-        print("LONG journal:", {k: round(v, 4) if isinstance(v, float) else v for k, v in j.items()})
+    def test_acceptance_suite_all_pass(self):
+        from app.acceptance import run_suite
+        self.e.close()
+        rep = run_suite(self.target, self.schema)
+        bad = [r for r in rep.results if not r["ok"]]
+        self.assertEqual(bad, [])
+        print(f"acceptance suite [{self.backend}]: {len(rep.results)}/{len(rep.results)} checks passed")
+        self.e = Engine(self.target, Config(), self.schema)
 
-    def test_short_lifecycle_mirrored(self):
-        q = self.e.submit("S1", "SHORT", 100.0, 104.0, T0)["quantity"]
-        UP, LO = 110.0, 90.0
-        self.assertEqual(self.e.tick(100.0, T0 + 60, UP, LO)["filled"], 1)
-        self.e.tick(90.0, T0 + 120, UP, LO)
-        p = self.e.open_position(); self.assertEqual(p["trail_stage"], "TOUCHED"); self.assertAlmostEqual(p["current_stop"], 90 * 1.0075)
-        self.e.tick(89.5, T0 + 180, UP, LO)
-        p = self.e.open_position(); self.assertEqual(p["trail_stage"], "CROSSED"); self.assertAlmostEqual(p["current_stop"], 89.5 * 1.0035)
-        self.e.tick(89.0, T0 + 240, UP, LO)
-        self.assertAlmostEqual(self.e.open_position()["current_stop"], 89 * 1.0035)
-        self.assertEqual(self.e.tick(89.4, T0 + 300, UP, LO)["closed"], 1)
-        j = self.e.journal()[0]
-        self.assertEqual(j["exit_reason"], "TRAILING_STOP")
-        self.assertAlmostEqual(j["net_pnl"], 10.6 * q - (100 + 89.4) * q * 0.0005)
-        self.assertEqual(j["initial_stop"], 104.0)
-        print("SHORT journal:", {k: round(v, 4) if isinstance(v, float) else v for k, v in j.items()})
+    def test_cross_process_restart_phases(self):
+        from app.acceptance import arm_restart, verify_restart
+        self.e.close()
+        self.assertTrue(arm_restart(self.target, self.schema))
+        rep = verify_restart(self.target, self.schema)                  # fresh Engine = fresh process state
+        self.assertEqual([r for r in rep.results if not r["ok"]], [])
+        self.e = Engine(self.target, Config(), self.schema)
 
-    def test_initial_stop_loss_is_fee_aware_4pct_and_gap_not_capped(self):
+    def test_initial_stop_loss_when_trail_wider_than_stop(self):
+        self.e.close(); self.e = Engine(self.target, Config(trail_pct=0.05), self.schema)
         self.e.submit("S2", "SHORT", 100.0, 104.0, T0); self.e.tick(100.0, T0 + 60)
+        self.assertEqual(self.e.open_position()["current_stop"], 104.0)
         self.e.tick(104.0, T0 + 120)
         j = self.e.journal()[0]
         self.assertEqual(j["exit_reason"], "STOP"); self.assertAlmostEqual(j["net_pnl"], -40.0, delta=0.01)
-        # after the loss equity is 960: next order sizes off 960
         r = self.e.submit("S3", "LONG", 100.0, 96.0, T0 + 200)
         self.assertAlmostEqual(r["planned_risk"], 960 * 0.04, delta=0.01)
+
+    def test_config_expiry_choices(self):
+        for m in (5, 15, 30, 60, 90): Config(expiry_minutes=m)
+        with self.assertRaises(ValueError): Config(expiry_minutes=45)
+        self.assertEqual(Config().expiry_minutes, 30)
 
     def test_gap_through_stop_can_exceed_cap(self):
         self.e.submit("G", "LONG", 100.0, 96.0, T0); self.e.tick(100.0, T0 + 60)
         self.e.tick(94.0, T0 + 120)                       # gap: fills at market, loss > 4% (not capped)
         self.assertLess(self.e.journal()[0]["net_pnl"], -40.0)
-
-    def test_expiry_and_no_invented_cancel(self):
-        self.e.submit("E1", "LONG", 100.0, 96.0, T0)
-        self.assertEqual(self.e.tick(150.0, T0 + 3600, 160.0, 90.0)["expired"], 0)   # price far away: still pending
-        self.assertIsNotNone(self.e.pending_order())
-        self.assertEqual(self.e.tick(101.0, T0 + 240 * 60 - 1)["expired"], 0)
-        self.assertEqual(self.e.tick(100.0, T0 + 240 * 60)["expired"], 1)            # at expiry: no fill even at limit
-        self.assertIsNone(self.e.open_position()); self.assertEqual(len(self.e.events("ORDER_EXPIRED")), 1)
 
     def test_idempotent_retry(self):
         a = self.e.submit("I1", "LONG", 100.0, 96.0, T0)
