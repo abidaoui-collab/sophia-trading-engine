@@ -37,13 +37,14 @@ def fetch_closed_4h(symbol=SYMBOL, limit=120, now_ms=None):
 class Pilot:
     def __init__(self, target, schema, interval=None, cfg=None, price_fn=fetch_price, candles_fn=fetch_closed_4h,
                  clock=time.time, feed=None):
+        self.lock = threading.RLock()  # serialize monitor, snapshots and console on this connection
         self.feed = feed                     # FeedCore (ws mode) or None (REST-poll mode, used by legacy tests)
         self.runner = None
         self.candles = None
         self.candles_at = 0.0
         self.target, self.schema = target, schema
         self.interval = interval if interval is not None else (5 if feed else 15)
-        self.cfg = cfg or Config(expiry_minutes=int(os.getenv('SOPHIA_PENDING_EXPIRY_MINUTES', '30')))
+        self.cfg = cfg or Config(cooldown_seconds=30 * 60, expiry_minutes=int(os.getenv('SOPHIA_PENDING_EXPIRY_MINUTES', '30')))
         self.price_fn, self.candles_fn, self.clock = price_fn, candles_fn, clock
         self.engine = None
         self.state = {"state": "STARTING", "last_tick_at": None, "last_price": None, "error": None,
@@ -74,6 +75,10 @@ class Pilot:
         return c
 
     def step(self):
+        with self.lock:
+            return self._step()
+
+    def _step(self):
         if self.engine is None:
             self.start_engine()
         now = self.clock()
@@ -128,14 +133,14 @@ class Pilot:
             try:
                 self.step()
             except Exception as exc:                      # fail closed: keep API up, retry, never trade blind
-                print(json.dumps({'message': f'PILOT_ERROR {type(exc).__name__}: {str(exc)[:160]}', 'level': 'error', 'event': 'PILOT_ERROR', 'error': f'{type(exc).__name__}: {str(exc)[:160]}'}), flush=True)
-                self.state.update(state="DEGRADED", error=f"{type(exc).__name__}: {str(exc)[:160]}")
-                try:
-                    if self.engine:
-                        self.engine.close()
-                except Exception:
-                    pass
-                self.engine = None
+                print(json.dumps({'message': f'PILOT_ERROR {type(exc).__name__}', 'level': 'error', 'event': 'PILOT_ERROR'}), flush=True)
+                with self.lock:
+                    self.state.update(state="DEGRADED", error=type(exc).__name__)
+                    try:
+                        if self.engine:
+                            self.engine.close()
+                    finally:
+                        self.engine = None
             self._stop.wait(self.interval)
 
     def stop(self):
@@ -144,6 +149,10 @@ class Pilot:
             self.runner.stop()
 
     def snapshot(self):
+        with self.lock:
+            return self._snapshot()
+
+    def _snapshot(self):
         e = self.engine
         snap = dict(self.state)
         if e:

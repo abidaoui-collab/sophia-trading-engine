@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sign in · Sophia</title>
+    <link rel="stylesheet" href="/dashboard/assets/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo">S</span>Sophia <span class="slash">/</span
+        ><span class="subbrand">Trading desk</span>
+      </div>
+      <span class="badge">PAPER ONLY</span>
+    </header>
+    <main class="login">
+      <div class="eyebrow">WORKSPACE <span>/</span> PRIVATE ACCESS</div>
+      <h1>Enter the paper desk</h1>
+      <p>
+        Use your private viewer or paper operator token. Your access level is
+        checked on the server.
+      </p>
+      <form class="panel" method="post" action="/dashboard/login">
+        <label
+          >Access token<input
+            required
+            type="password"
+            name="token"
+            autocomplete="current-password"
+            maxlength="512" /></label
+        ><button class="primary">Sign in</button>
+      </form>
+      <footer>SOPHIA <span>/</span> PAPER OPERATIONS</footer>
+    </main>
+  </body>
+</html>

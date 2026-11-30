@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sophia · Paper desk</title>
+    <link rel="stylesheet" href="/dashboard/assets/style.css" />
+    <script defer src="/dashboard/assets/console.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo" aria-hidden="true">S</span>Sophia
+        <span class="slash">/</span><span class="subbrand">Trading desk</span>
+      </div>
+      <form action="/dashboard/logout" method="post">
+        <span class="badge">PAPER ONLY</span>
+        <button class="quiet">Sign out</button>
+      </form>
+    </header>
+    <main>
+      <div class="eyebrow">WORKSPACE <span>/</span> STRATEGY PILOT</div>
+      <div class="title">
+        <div>
+          <h1>Paper desk</h1>
+          <p>A live view of your ETH strategy and simulated execution.</p>
+        </div>
+        <span class="status" id="status">Connecting</span>
+      </div>
+      <div role="alert" id="warning" hidden></div>
+      <section class="metrics" aria-label="Account summary">
+        <article>
+          <small>Settled equity</small><b id="equity">—</b
+          ><label>USD · after fees</label>
+        </article>
+        <article>
+          <small>Realized P&L</small><b id="realized">—</b
+          ><label>Closed paper trades</label>
+        </article>
+        <article>
+          <small>Unrealized P&L</small><b id="unrealized">—</b
+          ><label>Open position · gross</label>
+        </article>
+        <article>
+          <small>Exposure cap</small><b>1.00×</b
+          ><label>Unlevered paper capital</label>
+        </article>
+      </section>
+      <div class="grid">
+        <section class="panel market">
+          <div class="panelhead">
+            <div class="eyebrow">01 <span>/</span> MARKET MONITOR</div>
+            <span class="tag">4H</span>
+          </div>
+          <div class="instrument">
+            <h2>ETH <em>/ USDT</em></h2>
+            <b id="mark">—</b>
+          </div>
+          <div class="legend">
+            <i class="bb"></i>BB 20, 2 <i class="sma"></i>SMA 99
+            <span>Closed candles</span>
+          </div>
+          <canvas
+            id="priceChart"
+            aria-label="4-hour ETH candlesticks, Bollinger bands and SMA99"
+          ></canvas>
+          <div class="legend oscillator">
+            <i class="rs"></i>RSI 14 <i class="sma"></i>RSI-SMA 14
+          </div>
+          <canvas
+            id="rsiChart"
+            aria-label="Wilder RSI14 and its 14-period simple moving average"
+          ></canvas>
+          <div class="foot">
+            <span id="range">Awaiting candles</span><span>UTC</span>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panelhead">
+            <div class="eyebrow">02 <span>/</span> SIGNAL ENGINE</div>
+          </div>
+          <h2>Strategy readiness</h2>
+          <p>Last completed 4H setup</p>
+          <div class="tabs" id="tabs">
+            <button aria-pressed="true" data-side="LONG">Long</button
+            ><button aria-pressed="false" data-side="SHORT">Short</button>
+          </div>
+          <div class="score">
+            <strong id="score">—</strong> <span>of 7 gates passed</span>
+          </div>
+          <ol id="gates"></ol>
+        </section>
+        <section class="panel">
+          <div class="panelhead">
+            <div class="eyebrow">03 <span>/</span> PILOT BOOK</div>
+          </div>
+          <h2>Position & orders</h2>
+          <h3>Active position</h3>
+          <div id="position">Awaiting pilot</div>
+          <button id="close" class="danger" hidden>Emergency close</button>
+          <h3>Pending limit</h3>
+          <div id="pending">Awaiting pilot</div>
+          <p id="cooldown"></p>
+        </section>
+        <section class="panel">
+          <div class="panelhead">
+            <div class="eyebrow">04 <span>/</span> MANUAL EXECUTION</div>
+          </div>
+          <h2>Limit console</h2>
+          <p>Server-sized · 4% fee-aware risk cap</p>
+          <form id="order">
+            <fieldset disabled id="fields">
+              <div class="pair">
+                <label
+                  >Side<select name="side">
+                    <option>LONG</option>
+                    <option>SHORT</option>
+                  </select></label
+                ><label
+                  >Expiry<select name="expiry">
+                    <option value="5">5 min</option>
+                    <option value="15">15 min</option>
+                    <option value="30" selected>30 min</option>
+                    <option value="60">60 min</option>
+                    <option value="90">90 min</option>
+                  </select></label
+                >
+              </div>
+              <label
+                >Limit price (USDT)<input
+                  required
+                  type="number"
+                  step="any"
+                  min="0.000002"
+                  max="1000000000"
+                  name="price"
+                  placeholder="Enter limit price" /></label
+              ><button class="primary" type="submit">Place paper limit</button>
+            </fieldset>
+          </form>
+          <p id="availability"></p>
+        </section>
+      </div>
+      <section class="panel journal">
+        <div class="panelhead">
+          <div class="eyebrow">05 <span>/</span> AUDIT TRAIL</div>
+          <span class="tag">PILOT</span>
+        </div>
+        <h2>Trade journal</h2>
+        <div id="journal"></div>
+      </section>
+      <div id="result" role="status" aria-live="polite"></div>
+      <footer>
+        SOPHIA <span>/</span> PAPER OPERATIONS <span>·</span> No exchange
+        execution
+      </footer>
+    </main>
+  </body>
+</html>
