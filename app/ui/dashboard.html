@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Sophia · Paper desk</title>
     <link rel="stylesheet" href="/dashboard/assets/style.css" />
+    <link rel="stylesheet" href="/dashboard/assets/planner.css" />
+    <script defer src="/dashboard/assets/planner.js"></script>
     <script defer src="/dashboard/assets/console.js"></script>
   </head>
   <body>
@@ -22,8 +24,8 @@
       <div class="eyebrow">WORKSPACE <span>/</span> STRATEGY PILOT</div>
       <div class="title">
         <div>
-          <h1>Paper desk</h1>
-          <p>A live view of your ETH strategy and simulated execution.</p>
+          <h1>Sophia <em>V11</em></h1>
+          <p>ETH paper desk · chart, size and review before execution.</p>
         </div>
         <span class="status" id="status">Connecting</span>
       </div>
@@ -60,6 +62,14 @@
             <i class="bb"></i>BB 20, 2 <i class="sma"></i>SMA 99
             <span>Closed candles</span>
           </div>
+          <div class="toolbar" aria-label="Chart window">
+            <button id="zoomOut" aria-label="Zoom out">−</button
+            ><b id="bars">64 bars</b
+            ><button id="zoomIn" aria-label="Zoom in">+</button
+            ><button id="backBars" aria-label="Earlier candles">←</button
+            ><button id="nextBars" aria-label="Later candles">→</button
+            ><button id="chartReset">Latest</button>
+          </div>
           <canvas
             id="priceChart"
             aria-label="4-hour ETH candlesticks, Bollinger bands and SMA99"
@@ -74,10 +84,107 @@
           <div class="foot">
             <span id="range">Awaiting candles</span><span>UTC</span>
           </div>
+          <p id="inspectBar" class="chart-readout">
+            Move across either chart to inspect a candle.
+          </p>
+          <details class="annotations">
+            <summary>Support, resistance & manual levels</summary>
+            <p>
+              Confirmed after two later candles close. Daily levels use complete
+              UTC days.
+            </p>
+            <div class="toolbar">
+              <label
+                ><input type="checkbox" id="show4H" checked />4H swings</label
+              ><label
+                ><input type="checkbox" id="show1D" checked />Daily
+                swings</label
+              >
+            </div>
+            <div id="swingList"></div>
+            <form id="manualForm">
+              <label
+                >Manual level (USDT)<input
+                  id="manualPrice"
+                  type="number"
+                  min="0.000001"
+                  step="any"
+                  required /></label
+              ><button>Add level</button>
+            </form>
+            <div id="manualList"></div>
+            <p>Manual levels are saved in this browser only.</p>
+          </details>
+        </section>
+        <section class="panel planner">
+          <div class="panelhead">
+            <div class="eyebrow">02 <span>/</span> SCENARIO LAB</div>
+            <span class="tag">DRAFT ONLY</span>
+          </div>
+          <h2>Speedy planner</h2>
+          <p>Compare a draft against the opposite Bollinger band.</p>
+          <form id="draftForm">
+            <div class="pair">
+              <label
+                >Side<select id="draftSide">
+                  <option>LONG</option>
+                  <option>SHORT</option>
+                </select></label
+              ><label
+                >Target reference<select id="draftMode">
+                  <option value="band">Opposite BB</option>
+                  <option value="ratio">Desired net R:R</option>
+                  <option value="price">Custom price</option>
+                </select></label
+              >
+            </div>
+            <div class="pair">
+              <label
+                >Entry (USDT)<input
+                  id="draftEntry"
+                  type="number"
+                  step="any"
+                  required /></label
+              ><label
+                >Draft SL (USDT)<input
+                  id="draftStop"
+                  type="number"
+                  step="any"
+                  required
+              /></label>
+            </div>
+            <div class="pair">
+              <label
+                >Target (USDT)<input
+                  id="draftTarget"
+                  type="number"
+                  step="any"
+                  readonly /></label
+              ><label
+                >Desired net R:R<input
+                  id="draftRR"
+                  type="number"
+                  min="0.01"
+                  max="100"
+                  step="any"
+                  value="2"
+                  required
+              /></label>
+            </div>
+            <button class="primary" id="previewDraft">Validate preview</button>
+            <button type="button" id="resetDraft">Reset draft</button>
+          </form>
+          <p class="notice" id="previewStatus" role="status">
+            Drag chart lines or enter prices, then validate.
+          </p>
+          <div id="planMetrics"></div>
+          <p class="fine">
+            No order is placed. Draft SL and target never control a live exit.
+          </p>
         </section>
         <section class="panel">
           <div class="panelhead">
-            <div class="eyebrow">02 <span>/</span> SIGNAL ENGINE</div>
+            <div class="eyebrow">03 <span>/</span> SIGNAL ENGINE</div>
           </div>
           <h2>Strategy readiness</h2>
           <p>Last completed 4H setup</p>
@@ -89,10 +196,13 @@
             <strong id="score">—</strong> <span>of 7 gates passed</span>
           </div>
           <ol id="gates"></ol>
+          <p class="fine" id="avgRule">
+            RSI-SMA threshold: unspecified; not scored.
+          </p>
         </section>
         <section class="panel">
           <div class="panelhead">
-            <div class="eyebrow">03 <span>/</span> PILOT BOOK</div>
+            <div class="eyebrow">04 <span>/</span> PILOT BOOK</div>
           </div>
           <h2>Position & orders</h2>
           <h3>Active position</h3>
@@ -101,13 +211,18 @@
           <h3>Pending limit</h3>
           <div id="pending">Awaiting pilot</div>
           <p id="cooldown"></p>
+          <h3>Active trade diary</h3>
+          <div id="diary"></div>
         </section>
         <section class="panel">
           <div class="panelhead">
-            <div class="eyebrow">04 <span>/</span> MANUAL EXECUTION</div>
+            <div class="eyebrow">05 <span>/</span> MANUAL EXECUTION</div>
           </div>
           <h2>Limit console</h2>
-          <p>Server-sized · 4% fee-aware risk cap</p>
+          <p>
+            Separate from drafts: fixed 4% initial stop, pilot trailing exit, no
+            target order.
+          </p>
           <form id="order">
             <fieldset disabled id="fields">
               <div class="pair">
@@ -140,15 +255,15 @@
           </form>
           <p id="availability"></p>
         </section>
+        <section class="panel journal">
+          <div class="panelhead">
+            <div class="eyebrow">06 <span>/</span> AUDIT TRAIL</div>
+            <span class="tag">PILOT</span>
+          </div>
+          <h2>Trade journal</h2>
+          <div id="journal"></div>
+        </section>
       </div>
-      <section class="panel journal">
-        <div class="panelhead">
-          <div class="eyebrow">05 <span>/</span> AUDIT TRAIL</div>
-          <span class="tag">PILOT</span>
-        </div>
-        <h2>Trade journal</h2>
-        <div id="journal"></div>
-      </section>
       <div id="result" role="status" aria-live="polite"></div>
       <footer>
         SOPHIA <span>/</span> PAPER OPERATIONS <span>·</span> No exchange

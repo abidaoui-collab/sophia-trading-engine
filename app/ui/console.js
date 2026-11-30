@@ -85,6 +85,7 @@ function draw(id, data, osc = false) {
   );
   let lo = osc ? 0 : Math.min(...vals),
     hi = osc ? 100 : Math.max(...vals);
+  if (!osc) [lo, hi] = planner.viewport([lo, hi]);
   const y = (v) => 5 + ((hi - v) / (hi - lo || 1)) * (h - 12);
   function line(x1, y1, x2, y2, col) {
     c.strokeStyle = col;
@@ -140,9 +141,11 @@ function draw(id, data, osc = false) {
     });
     c.stroke();
   }
+  planner.overlays(c, data, osc, plot, h, x, y, lo, hi);
 }
 function charts() {
-  const d = state?.series.slice(-64) || [];
+  const d = planner.windowBars(state?.series || []);
+  planner.readout(d);
   draw("priceChart", d);
   draw("rsiChart", d, true);
   text(
@@ -226,6 +229,7 @@ function render(s) {
       : "",
   );
   readiness();
+  planner.controls(s);
   charts();
   availability();
   const j = $("journal");
@@ -269,6 +273,7 @@ async function refresh() {
     render(await r.json());
   } catch {
     state = null;
+    planner.offline();
     availability();
     text("status", "Disconnected");
     $("status").className = "status";
@@ -283,6 +288,7 @@ async function poll() {
   await refresh();
   setTimeout(poll, 5000);
 }
+planner.bind();
 poll();
 async function action(path, body) {
   busy = true;
