@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .pilot import BAND_GRACE, FOUR_H
+from .planner import Draft, preview, swings
 from .strategy import bands_at, evaluate, rsi_series, sma_series
 
 ASSETS = Path(__file__).with_name("ui")
@@ -186,7 +187,7 @@ def dashboard_router(get_pilot):
         return FileResponse(ASSETS / "dashboard.html", headers=HEADERS)
 
     @router.get("/dashboard/assets/{name}")
-    def asset(name: Literal["style.css", "console.js"]):
+    def asset(name: Literal["style.css", "console.js", "planner.js", "planner.css"]):
         return FileResponse(ASSETS / name, headers=HEADERS)
 
     @router.get("/dashboard/state")
@@ -222,6 +223,14 @@ def dashboard_router(get_pilot):
                     "as_of": now,
                     "fresh": mark is not None,
                     "series": chart(candles),
+                    "swings": swings(candles, now),
+                    "fee_rate": e.cfg.fee_rate,
+                    "diary": e.s.all(
+                        "select ts,kind,details from events where order_id=? order by id desc limit 16",
+                        (pos["order_id"] if pos else pending["id"],),
+                    )
+                    if pos or pending
+                    else [],
                     "gates": gates["checks"] if gates else {},
                     "equity": equity,
                     "realized": equity - e.cfg.starting_equity,
@@ -231,6 +240,46 @@ def dashboard_router(get_pilot):
                     "cooldown_until": e.cooldown_until(),
                     "journal": journal,
                 },
+                headers=HEADERS,
+            )
+
+    @router.post("/dashboard/preview")
+    def plan(body: Draft, request: Request):
+        role = access(request)
+        same_origin(request)
+        p = pilot()
+        with p.lock:
+            e, now = p.engine, p.clock()
+            mark = quote(p, now)
+            if not e or mark is None or len(p.candles or []) < 20:
+                raise HTTPException(
+                    409, "A fresh mark and 20 closed candles are required."
+                )
+            closed = [c for c in p.candles if c["open_ts"] + FOUR_H <= now]
+            if len(closed) < 20:
+                raise HTTPException(409, "Insufficient closed candle history.")
+            upper, _, lower = bands_at([c["close"] for c in closed], len(closed) - 1)
+            try:
+                result = preview(
+                    body, e.cfg, e.equity(), upper if body.side == "LONG" else lower
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc))
+            blockers = []
+            if role != "operator":
+                blockers.append("Viewer access")
+            if (body.side == "LONG" and body.entry > mark) or (
+                body.side == "SHORT" and body.entry < mark
+            ):
+                blockers.append("Entry is not a resting limit")
+            if e.open_position() or e.pending_order():
+                blockers.append("Book occupied")
+            if e.cooldown_until() > now:
+                blockers.append("Cooldown active")
+            return JSONResponse(
+                dict(
+                    result, as_of=now, mark=mark, blockers=blockers, preview_only=True
+                ),
                 headers=HEADERS,
             )
 

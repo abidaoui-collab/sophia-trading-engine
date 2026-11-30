@@ -1,0 +1,146 @@
+h1 em {
+  font:
+    600 0.48em ui-monospace,
+    monospace;
+  color: var(--green);
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+.planner {
+  border-top: 2px solid #79cbaa;
+}
+.planner h2,
+.market h2 {
+  margin: 0 0 0.15em;
+}
+.planner form {
+  margin-top: 16px;
+}
+.planner .notice,
+.annotations,
+.fine,
+.chart-readout {
+  font-size: 12px;
+}
+.planner .notice {
+  margin: 14px 0 8px;
+  color: var(--green);
+}
+.fine {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  color: var(--muted);
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 9px 0;
+}
+.toolbar b,
+.chart-readout,
+#diary,
+#swingList {
+  font:
+    11px/1.6 ui-monospace,
+    monospace;
+  color: #adbcc9;
+}
+.toolbar button,
+#manualList button {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+.toolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.toolbar input {
+  margin: 0;
+  width: auto;
+}
+.chart-readout {
+  min-height: 33px;
+  padding: 7px 0 0;
+}
+.market canvas {
+  height: 220px;
+  touch-action: pan-y;
+}
+.market #priceChart {
+  touch-action: none;
+  cursor: crosshair;
+}
+.market #rsiChart {
+  height: 116px;
+  cursor: crosshair;
+}
+.annotations {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.annotations summary {
+  cursor: pointer;
+  color: #c7d5dd;
+}
+.annotations p {
+  margin: 5px 0;
+}
+.annotations form {
+  display: flex;
+  align-items: end;
+  gap: 7px;
+  margin: 8px 0;
+}
+.annotations input {
+  margin-bottom: 0;
+}
+.annotations button {
+  font-size: 12px;
+}
+.planner input[readonly] {
+  color: var(--muted);
+  border-style: dashed;
+}
+.planner #planMetrics dl {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+#diary {
+  max-height: 175px;
+  overflow: auto;
+}
+#diary p {
+  font-size: 11px;
+}
+#manualList {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.panel.planner {
+  align-self: start;
+}
+@media (min-width: 821px) {
+  .grid {
+    grid-template-columns: minmax(0, 1.65fr) minmax(330px, 1fr);
+  }
+}
+@media (max-width: 540px) {
+  .market canvas {
+    height: 180px;
+  }
+  .market #rsiChart {
+    height: 105px;
+  }
+  .toolbar button {
+    min-height: 34px;
+  }
+  .pair {
+    gap: 8px;
+  }
+}

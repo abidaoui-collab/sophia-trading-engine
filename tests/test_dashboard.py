@@ -80,6 +80,47 @@ class Console(unittest.TestCase):
             headers=self.h,
         )
 
+    def test_preview_never_writes_and_custom_terms_do_not_execute(self):
+        terms = dict(side="LONG", entry=99, stop=98, mode="band", desired_rr=2)
+
+        def call(**extra):
+            return self.client.post(
+                "/dashboard/preview", headers=self.h, json={**terms, **extra}
+            )
+
+        self.assertEqual(call().status_code, 401)
+        self.login(self.viewer)
+        r = call().json()
+        self.assertTrue(r["preview_only"])
+        self.assertIn("Viewer access", r["blockers"])
+        self.assertAlmostEqual(r["band"], 100)
+        self.assertEqual(r["target"], 100)
+        self.h["origin"] = "https://elsewhere.test"
+        self.assertEqual(call().status_code, 403)
+        self.h["origin"] = "https://desk.test"
+        self.login(self.operator)
+        self.assertEqual(call(equity=10000000).status_code, 422)
+        self.assertEqual(
+            call(entry=101, mode="ratio").json()["blockers"],
+            ["Entry is not a resting limit"],
+        )
+        self.assertEqual(self.e.events(), [])
+        self.assertIsNone(self.e.pending_order())
+        self.assertEqual(self.order(stop=98, target=120).status_code, 422)
+        self.assertEqual(self.order().json()["status"], "PENDING")
+        self.e.tick(100, self.t)
+        p = self.e.open_position()
+        self.assertEqual(p["initial_stop"], 96)
+        self.assertGreater(p["current_stop"], 96)
+        self.assertIn("Book occupied", call().json()["blockers"])
+        self.assertEqual(self.e.open_position(), p)
+        kinds = {
+            row["kind"] for row in self.client.get("/dashboard/state").json()["diary"]
+        }
+        self.assertTrue({"ORDER_FILLED", "STOP_TIGHTENED"} <= kinds)
+        self.t += 100
+        self.assertEqual(call().status_code, 409)
+
     def test_roles_origin_and_cookie(self):
         self.assertEqual(self.client.get("/dashboard/state").status_code, 401)
         self.assertEqual(self.order().status_code, 401)
