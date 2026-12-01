@@ -330,6 +330,12 @@ $("order").onsubmit = async (e) => {
       expiry_minutes: Number(f.get("expiry")),
     },
     fingerprint = JSON.stringify(terms);
+  if (
+    !confirm(
+      `Place legacy paper ${terms.side} limit at ${terms.limit_price}, ${terms.expiry_minutes} min expiry, fixed 4% initial stop and BB trailing without TP?`,
+    )
+  )
+    return;
   let attempt = JSON.parse(sessionStorage.getItem("paper-limit") || "null");
   if (!attempt || attempt.fingerprint !== fingerprint)
     attempt = { fingerprint, id: crypto.randomUUID() };

@@ -85,7 +85,7 @@ class Engine:
         return self.s.all("select * from events order by id")
 
     def open_position(self):
-        return self.s.one("select * from positions where status='OPEN'")
+        return self.s.one("select p.*, o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='OPEN'")
 
     def pending_order(self):
         return self.s.one("select * from orders where status='PENDING'")
@@ -146,6 +146,99 @@ class Engine:
             self.s.rollback()
             raise
 
+    def approve(self, cid, validate):
+        """Atomic receipt, plan, and optional market fill. validate reads a fresh quote AFTER the writer lock."""
+        self.s.begin()
+        try:
+            old = self.s.one(
+                "select id,status from orders where client_request_id=?", (cid,)
+            )
+            if old:
+                self.s.commit()
+                return dict(order_id=old["id"], status=old["status"], idempotent=True)
+            plan, mark, now = validate()
+            eq = self.equity()
+            if (
+                self.open_position()
+                or self.pending_order()
+                or now < self.cooldown_until()
+            ):
+                raise ValueError("Book occupied or cooldown active; review again.")
+            if eq != plan["equity"] or not plan["issued"] <= now < plan["deadline"]:
+                raise ValueError("Approval expired or equity changed; review again.")
+            market = plan["order_type"] == "MARKET"
+            side, stop, qty = plan["side"], plan["stop"], plan["quantity"]
+            price = mark if market else plan["entry"]
+            if market and not plan["low"] <= price <= plan["high"]:
+                raise ValueError(
+                    "Mark moved outside the approved window; review again."
+                )
+            if not market and (
+                (side == "LONG" and price > mark) or (side == "SHORT" and price < mark)
+            ):
+                raise ValueError("Limit is no longer resting; review again.")
+            risk = qty * (abs(price - stop) + plan["fee"] * (price + stop))
+            if not (
+                0 < qty * price <= eq * self.cfg.max_leverage + 1e-9
+                and 0
+                < risk
+                <= min(plan["max_risk"], eq * self.cfg.max_equity_risk) + 1e-9
+            ):
+                raise ValueError("Risk or exposure exceeds approved limits.")
+            oid = self.s.one(
+                "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,status,planned_risk,equity_at_request,created_ts,expires_ts,signal) values(?,?,?,?,?,'PENDING',?,?,?,?,?) returning id",
+                (
+                    cid,
+                    side,
+                    price,
+                    qty,
+                    stop,
+                    risk,
+                    eq,
+                    now,
+                    now + 60 * plan["expiry_minutes"],
+                    json.dumps({"approved_plan": plan}, sort_keys=True),
+                ),
+            )["id"]
+            self._event(now, "PLAN_APPROVED", oid, risk=risk, mode=plan["exit_mode"])
+            if market:
+                self._fill(self.pending_order(), now)
+                self._monitor(
+                    self.open_position(),
+                    mark,
+                    now,
+                    plan["band"] if side == "LONG" else None,
+                    plan["band"] if side == "SHORT" else None,
+                    {"closed": 0, "stop_moved": 0},
+                )
+            else:
+                self._event(now, "ORDER_PENDING", oid, qty=qty, risk=risk)
+            self.s.commit()
+            return dict(
+                order_id=oid, status="FILLED" if market else "PENDING", idempotent=False
+            )
+        except Exception:
+            self.s.rollback()
+            raise
+
+    def _fill(self, o, now):
+        fill = o["limit_price"]
+        pid = self.s.one(
+            "insert into positions(order_id,side,entry_price,quantity,initial_stop,current_stop,best_price,status,opened_ts) values(?,?,?,?,?,?,?,'OPEN',?) returning id",
+            (
+                o["id"],
+                o["side"],
+                fill,
+                o["quantity"],
+                o["initial_stop"],
+                o["initial_stop"],
+                fill,
+                now,
+            ),
+        )["id"]
+        self.s.x("update orders set status='FILLED' where id=?", (o["id"],))
+        self._event(now, "ORDER_FILLED", o["id"], pid, price=fill)
+
     def _reject(self, cid, side, lp, stop, qty, eq, now, reason):
         oid = self.s.one(
             "insert into orders(client_request_id,side,limit_price,quantity,initial_stop,status,planned_risk,"
@@ -166,14 +259,7 @@ class Engine:
                     self.s.x("update orders set status='EXPIRED' where id=?", (o["id"],))
                     self._event(now, "ORDER_EXPIRED", o["id"]); out["expired"] += 1
                 elif (price <= o["limit_price"]) if o["side"] == "LONG" else (price >= o["limit_price"]):
-                    fill = o["limit_price"]  # limit fills at limit, never better
-                    # initial stop is on the position at fill time: no unprotected window
-                    pid = self.s.one(
-                        "insert into positions(order_id,side,entry_price,quantity,initial_stop,current_stop,"
-                        "best_price,status,opened_ts) values(?,?,?,?,?,?,?,'OPEN',?) returning id",
-                        (o["id"], o["side"], fill, o["quantity"], o["initial_stop"], o["initial_stop"], fill, now))["id"]
-                    self.s.x("update orders set status='FILLED' where id=?", (o["id"],))
-                    self._event(now, "ORDER_FILLED", o["id"], pid, price=fill)
+                    self._fill(o, now)
                     out["filled"] += 1
             p = self.open_position()
             if p:
@@ -190,7 +276,7 @@ class Engine:
             raise ValueError('No valid mark')
         self.s.begin()
         try:
-            p = self.s.one('select * from positions where id=?', (position_id,))
+            p = self.s.one('select p.*,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.id=?', (position_id,))
             if not p:
                 raise LookupError('Position not found')
             if p['status'] == 'OPEN':
@@ -206,6 +292,12 @@ class Engine:
         stop = p["current_stop"]
         if (price <= stop) if long else (price >= stop):
             return self._close(p, price, now, "STOP", out)
+        plan = self.position_plan(p)
+        if plan and plan['exit_mode']=='FIXED':
+            target = plan['target']
+            if (long and price >= target) or (not long and price <= target):
+                return self._close(p,target,now,'FIXED_TARGET',out)
+            return  # fixed bracket: initial SL, no trailing
         best = max(p["best_price"], price) if long else min(p["best_price"], price)
         stage = p["trail_stage"]
         opp = upper if long else lower
@@ -218,7 +310,8 @@ class Engine:
                 stage = "TOUCHED"
             if stage != p["trail_stage"]:
                 self._event(now, "TRAIL_STAGE", p["order_id"], p["id"], frm=p["trail_stage"], to=stage, price=price, band=opp)
-        d = {"NONE": c.trail_pct, "TOUCHED": c.touch_trail_pct, "CROSSED": c.cross_trail_pct}[stage]
+        trails = plan['trails'] if plan else (c.trail_pct, c.touch_trail_pct, c.cross_trail_pct)
+        d = trails[('NONE','TOUCHED','CROSSED').index(stage)]
         trail = best * (1 - d) if long else best * (1 + d)
         new = max(stop, trail) if long else min(stop, trail)       # tighten only; never loosen
         if new != stop:
@@ -226,10 +319,15 @@ class Engine:
             self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new, stage=stage)
         self.s.x("update positions set best_price=?,current_stop=?,trail_stage=? where id=?", (best, new, stage, p["id"]))
 
+    @staticmethod
+    def position_plan(p):
+        return json.loads(p.get('order_signal') or '{}').get('approved_plan') if p else None
+
     def _close(self, p, price, now, reason, out):
         sign = 1 if p["side"] == "LONG" else -1
         gross = sign * (price - p["entry_price"]) * p["quantity"]
-        fees = (p["entry_price"] + price) * p["quantity"] * self.cfg.fee_rate
+        plan = self.position_plan(p)
+        fees = (p["entry_price"] + price) * p["quantity"] * (plan['fee'] if plan else self.cfg.fee_rate)
         reason = "TRAILING_STOP" if reason == "STOP" and p["current_stop"] != p["initial_stop"] else reason
         self.s.x("update positions set status='CLOSED',closed_ts=?,exit_price=?,exit_reason=?,"
                  "gross_pnl=?,fees=?,net_pnl=? where id=?", (now, price, reason, gross, fees, gross - fees, p["id"]))

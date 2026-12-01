@@ -1,4 +1,4 @@
-/* Draft state is local to the page. The only request from this module is a read-only preview. */
+/* Draft edits never write the ledger. Confirmation sends only the operator's preview ticket. */
 const planner = (() => {
   let count = 64,
     offset = 0,
@@ -11,6 +11,8 @@ const planner = (() => {
     validatedAt = 0,
     marketKey = "",
     levels = [];
+  let approval = null,
+    sending = false;
   const colors = { entry: "#86b3ff", stop: "#f59c99", target: "#80deb2" };
   const node = (k) => document.getElementById(k),
     val = (k) => Number(node(k).value);
@@ -21,11 +23,14 @@ const planner = (() => {
   const mode = () => node("draftMode").value,
     sign = () => (node("draftSide").value === "LONG" ? 1 : -1);
   function draftLines() {
+    if (state?.position || state?.pending) return []; // working levels are not draggable
     return Object.entries(ids)
       .map(([k, id]) => [k, val(id)])
       .filter(([, v]) => v > 0);
   }
   function invalidate(msg = "Draft changed · validate again.") {
+    approval = null;
+    node("confirmTrade").disabled = true;
     revision++;
     validatedAt = 0;
     node("planMetrics").replaceChildren();
@@ -38,6 +43,8 @@ const planner = (() => {
       s = val("draftStop"),
       f = state?.fee_rate,
       dir = sign();
+    node("draftEntry").readOnly = node("orderType").value === "MARKET";
+    node("planExpiry").disabled = node("draftEntry").readOnly;
     node("draftTarget").readOnly = m !== "price";
     if (m === "band") put("draftTarget", dir === 1 ? last?.upper : last?.lower);
     if (m === "ratio")
@@ -73,7 +80,26 @@ const planner = (() => {
       marketKey = key;
       updateTarget();
     }
-    node("previewDraft").disabled = !s.fresh;
+    node("chartTrade").disabled =
+      !s.fresh ||
+      s.role !== "operator" ||
+      !!s.position ||
+      !!s.pending ||
+      s.as_of < s.cooldown_until ||
+      sending;
+    node("chartClose").hidden = !s.position || s.role !== "operator";
+    node("chartClose").disabled = !s.fresh || busy;
+    const p = s.position,
+      a = s.active_plan;
+    text(
+      "chartPosition",
+      p
+        ? `${p.side} · fill ${fmt(p.entry_price)} · stop ${fmt(p.current_stop)} · ${a?.exit_mode === "FIXED" ? "fixed TP " + fmt(a.target) : "BB trail " + p.trail_stage} · net at stop ${money(s.stop_net)} · protected profit ${money(Math.max(0, s.stop_net))} before gaps`
+        : s.pending
+          ? `Pending ${s.pending.side} limit at ${fmt(s.pending.limit_price)} · expires ${utc(s.pending.expires_ts)} UTC`
+          : "Flat · no active paper trade",
+    );
+    node("previewDraft").disabled = !s.fresh || sending;
     if (validatedAt && s.as_of - validatedAt > 30)
       invalidate("Preview expired · validate again.");
     const avg = s.series.at(-1)?.avg;
@@ -102,9 +128,54 @@ const planner = (() => {
     text("bars", `${n} bars`);
     return all.slice(end - n, end);
   }
+  function activeLines() {
+    const p = state?.position,
+      o = state?.pending,
+      a = state?.active_plan;
+    if (!p && !o) return [];
+    const long = (p || o).side === "LONG";
+    return [
+      [p ? "Fill" : "Limit", p?.entry_price ?? o.limit_price, colors.entry],
+      ["Initial SL", p?.initial_stop ?? o?.initial_stop, colors.stop],
+      ...(p && a?.exit_mode !== "FIXED"
+        ? [["Trail SL", p.current_stop, "#f6c77a"]]
+        : []),
+      [
+        a?.exit_mode === "FIXED" ? "Fixed TP" : "BB ref",
+        a?.exit_mode === "FIXED"
+          ? a.target
+          : long
+            ? state.series.at(-1)?.upper
+            : state.series.at(-1)?.lower,
+        colors.target,
+      ],
+    ].filter(([, v]) => Number.isFinite(v));
+  }
+  function markers(data) {
+    const rows = state?.journal || [],
+      p = state?.position,
+      first = data[0]?.open_ts,
+      last = data.at(-1)?.open_ts;
+    return [
+      ...rows.flatMap((r) => [
+        ["F", r.opened_ts, r.entry_price],
+        ["X", r.closed_ts, r.exit_price],
+      ]),
+      ...(p ? [["F", p.opened_ts, p.entry_price]] : []),
+    ].filter(
+      ([, ts]) =>
+        ts >= first &&
+        (ts < last + 14400 ||
+          (last === state?.series.at(-1)?.open_ts && ts <= state.as_of)),
+    );
+  }
   function viewport(bounds) {
     if (pinned) return pinned;
-    const values = draftLines().map(([, v]) => v);
+    const values = [
+      ...draftLines().map(([, v]) => v),
+      ...activeLines().map(([, v]) => v),
+      ...markers(windowBars(state?.series || [])).map(([, t, v]) => v),
+    ];
     const lo = Math.min(bounds[0], ...values),
       hi = Math.max(bounds[1], ...values),
       pad = (hi - lo || 1) * 0.05;
@@ -157,6 +228,23 @@ const planner = (() => {
           k === "stop" ? "Draft SL" : k === "entry" ? "Entry" : "Target",
           [5, 3],
         );
+      for (const [label, px, color] of activeLines())
+        line(px, 0, color, label, []);
+      for (const [label, ts, px] of markers(data)) {
+        const idx = data.findLastIndex((d) => d.open_ts <= ts);
+        if (idx < 0) continue;
+        const mx =
+          ts >= data.at(-1).open_ts + 14400
+            ? plot - (label === "F" ? 20 : 9)
+            : x(idx) + (label === "F" ? -3 : 3);
+        const my = y(px);
+        c.fillStyle = label === "F" ? "#8fc8ff" : "#f4c483";
+        c.beginPath();
+        c.arc(mx, my, 6, 0, 2 * Math.PI);
+        c.fill();
+        c.fillStyle = "#11191e";
+        c.fillText(label, mx - 3, my + 3);
+      }
     }
     if (cursor !== null && data[cursor.i]) {
       const px = x(cursor.i);
@@ -239,6 +327,8 @@ const planner = (() => {
   }
   async function validate(e) {
     e.preventDefault();
+    if (sending) return;
+    if (!node("draftForm").reportValidity()) return;
     invalidate("Validating against the pilot…");
     const version = revision;
     const body = {
@@ -246,6 +336,9 @@ const planner = (() => {
       entry: val("draftEntry"),
       stop: val("draftStop"),
       mode: mode(),
+      order_type: node("orderType").value,
+      exit_mode: node("exitMode").value,
+      expiry_minutes: val("planExpiry"),
       desired_rr: val("draftRR"),
       target: mode() === "price" ? val("draftTarget") : null,
     };
@@ -269,11 +362,30 @@ const planner = (() => {
             : "Check the draft prices and desired ratio.",
         );
       validatedAt = r.as_of;
+      if (r.ticket) {
+        approval = r;
+        node("confirmTrade").disabled = false;
+      }
+      if (body.order_type === "MARKET") {
+        put("draftEntry", r.entry);
+        put("draftTarget", r.target);
+        charts();
+      }
       text(
         "previewStatus",
         `Validated ${utc(r.as_of)} UTC · snapshot only${r.blockers.length ? " · " + r.blockers.join("; ") : ""}`,
       );
       fields("planMetrics", [
+        [
+          "Order",
+          `${r.plan.side} ${r.plan.order_type} · ${r.plan.order_type === "LIMIT" ? r.plan.expiry_minutes + " min" : "fresh mark"}`,
+        ],
+        ["Approved fill window", `${fmt(r.plan.low)} – ${fmt(r.plan.high)}`],
+        [
+          "Stop / exit",
+          `${fmt(r.stop)} · ${r.plan.exit_mode === "FIXED" ? "fixed TP" : "BB trail; no TP"}`,
+        ],
+        ["Maximum planned loss", money(r.plan.max_risk)],
         ["Gross / net R:R", `${fmt(r.gross_rr)} / ${fmt(r.net_rr)}`],
         ["Fee-aware size", `${r.quantity.toFixed(6)} ETH`],
         ["Notional", money(r.notional)],
@@ -290,7 +402,59 @@ const planner = (() => {
       if (revision === version) invalidate(err.message);
     }
   }
+  async function confirmPlan() {
+    const r = approval;
+    if (!r || sending) return;
+    const a = r.plan;
+    if (
+      !confirm(
+        `Confirm PAPER ${a.side} ${a.order_type}: ${a.quantity} ETH. Entry ${fmt(a.low)}–${fmt(a.high)}, initial SL ${fmt(a.stop)}, ${a.exit_mode === "FIXED" ? "fixed target " + fmt(a.target) : "BB trailing (no target exit)"}. Max planned loss ${money(a.max_risk)}. ${a.order_type === "LIMIT" ? "Expires in " + a.expiry_minutes + " minutes." : ""}`,
+      )
+    )
+      return;
+    sending = true;
+    node("confirmTrade").disabled = true;
+    try {
+      const res = await fetch("/dashboard/confirm", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-sophia-action": "paper",
+        },
+        body: JSON.stringify({ ticket: r.ticket, confirmed: true }),
+        signal: AbortSignal.timeout(12000),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        invalidate(
+          typeof out.detail === "string" ? out.detail : "Review again.",
+        );
+        return;
+      }
+      invalidate(
+        `Paper order ${out.order_id} · ${out.status}${out.idempotent ? " · already accepted" : ""}`,
+      );
+      show(`Paper order ${out.order_id} · ${out.status}`);
+    } catch {
+      text(
+        "previewStatus",
+        "Response unknown. Check the book; retrying the same preview cannot duplicate it.",
+      );
+    } finally {
+      sending = false;
+      await refresh();
+      node("confirmTrade").disabled = !approval;
+    }
+  }
   function bind() {
+    node("chartTrade").onclick = async (e) => {
+      await validate(e);
+      node("previewStatus").scrollIntoView({ block: "center" });
+      if (approval) node("confirmTrade").focus();
+    };
+    node("confirmTrade").onclick = confirmPlan;
+    node("chartClose").onclick = () => node("close").click();
+    node("orderType").onchange = reset;
     node("zoomIn").onclick = () => zoom(0.7);
     node("zoomOut").onclick = () => zoom(1.5);
     node("backBars").onclick = () => {
@@ -329,6 +493,8 @@ const planner = (() => {
           .map(([k, v]) => [k, Math.abs(geom.y(v) - py)])
           .sort((a, b) => a[1] - b[1])[0];
         if (near && near[1] <= 10) {
+          if (near[0] === "entry" && node("orderType").value === "MARKET")
+            return;
           dragging = near[0];
           pinned = [geom.lo, geom.hi];
           el.setPointerCapture(e.pointerId);
@@ -402,6 +568,8 @@ const planner = (() => {
     controls,
     offline() {
       invalidate("Pilot unavailable · preview locked.");
+      node("chartTrade").disabled = true;
+      node("chartClose").disabled = true;
       node("previewDraft").disabled = true;
     },
   };

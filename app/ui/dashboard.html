@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Sophia · Paper desk</title>
+    <title>Sophia V11.1 · Paper desk</title>
     <link rel="stylesheet" href="/dashboard/assets/style.css" />
     <link rel="stylesheet" href="/dashboard/assets/planner.css" />
     <script defer src="/dashboard/assets/planner.js"></script>
@@ -24,7 +24,7 @@
       <div class="eyebrow">WORKSPACE <span>/</span> STRATEGY PILOT</div>
       <div class="title">
         <div>
-          <h1>Sophia <em>V11</em></h1>
+          <h1>Sophia <em>V11.1</em></h1>
           <p>ETH paper desk · chart, size and review before execution.</p>
         </div>
         <span class="status" id="status">Connecting</span>
@@ -69,7 +69,12 @@
             ><button id="backBars" aria-label="Earlier candles">←</button
             ><button id="nextBars" aria-label="Later candles">→</button
             ><button id="chartReset">Latest</button>
+            <button class="primary" id="chartTrade" disabled>Take Trade</button
+            ><button id="chartClose" class="danger" hidden>
+              Emergency close on chart
+            </button>
           </div>
+          <p id="chartPosition" class="chart-readout">No active paper trade.</p>
           <canvas
             id="priceChart"
             aria-label="4-hour ETH candlesticks, Bollinger bands and SMA99"
@@ -118,12 +123,35 @@
         </section>
         <section class="panel planner">
           <div class="panelhead">
-            <div class="eyebrow">02 <span>/</span> SCENARIO LAB</div>
-            <span class="tag">DRAFT ONLY</span>
+            <div class="eyebrow">02 <span>/</span> PAPER EXECUTION</div>
+            <span class="tag">CONFIRM REQUIRED</span>
           </div>
-          <h2>Speedy planner</h2>
-          <p>Compare a draft against the opposite Bollinger band.</p>
+          <h2>Speedy trade console</h2>
+          <p>Review a server-priced paper order. No exchange execution.</p>
           <form id="draftForm">
+            <div class="pair">
+              <label
+                >Order type<select id="orderType">
+                  <option value="LIMIT">Resting limit</option>
+                  <option value="MARKET">Market · ±0.10% window</option>
+                </select></label
+              ><label
+                >Exit policy<select id="exitMode">
+                  <option value="FIXED">Fixed SL + target</option>
+                  <option value="BB_TRAIL">BB trailing · no TP</option>
+                </select></label
+              >
+            </div>
+            <label
+              >Pending expiry<select id="planExpiry">
+                <option>5</option>
+                <option>15</option>
+                <option selected>30</option>
+                <option>60</option>
+                <option>90</option>
+              </select>
+              minutes · limits only</label
+            >
             <div class="pair">
               <label
                 >Side<select id="draftSide">
@@ -171,15 +199,20 @@
                   required
               /></label>
             </div>
-            <button class="primary" id="previewDraft">Validate preview</button>
+            <button class="primary" id="previewDraft">Review paper plan</button>
             <button type="button" id="resetDraft">Reset draft</button>
           </form>
           <p class="notice" id="previewStatus" role="status">
             Drag chart lines or enter prices, then validate.
           </p>
           <div id="planMetrics"></div>
+          <button id="confirmTrade" class="primary" disabled>
+            Confirm paper trade
+          </button>
           <p class="fine">
-            No order is placed. Draft SL and target never control a live exit.
+            Fixed brackets exit at the approved target or stop. BB trailing
+            tightens from fill using completed bands; the displayed target is a
+            reference only. Gap losses may exceed planned risk.
           </p>
         </section>
         <section class="panel">
@@ -218,7 +251,7 @@
           <div class="panelhead">
             <div class="eyebrow">05 <span>/</span> MANUAL EXECUTION</div>
           </div>
-          <h2>Limit console</h2>
+          <h2>Legacy limit console</h2>
           <p>
             Separate from drafts: fixed 4% initial stop, pilot trailing exit, no
             target order.
