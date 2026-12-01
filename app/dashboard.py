@@ -6,18 +6,20 @@ import math
 import os
 import secrets
 import time
+from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .pilot import BAND_GRACE, FOUR_H
-from .planner import Draft, preview, swings
+from .planner import swings
+from .trade import TradeDraft, terms
 from .strategy import bands_at, evaluate, rsi_series, sma_series
 
 ASSETS = Path(__file__).with_name("ui")
@@ -130,8 +132,20 @@ class Limit(BaseModel):
     expiry_minutes: Literal[5, 15, 30, 60, 90] = 30
 
 
+class Approval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticket: UUID
+    confirmed: Literal[True]
+
+
 def dashboard_router(get_pilot):
     router = APIRouter()
+    # Unconfirmed previews are intentionally transient. Accepted receipts survive restarts.
+    tickets = OrderedDict()
+
+    def receipt(request, ticket):
+        identity = request.cookies[COOKIE] + ":" + str(ticket)
+        return "desk:" + hashlib.sha256(identity.encode()).hexdigest()
 
     def pilot():
         p = get_pilot()
@@ -211,8 +225,11 @@ def dashboard_router(get_pilot):
             )
             gates = evaluate(candles, detail=True)
             journal = e.s.all(
-                "select id,side,quantity,entry_price,exit_price,exit_reason,net_pnl,closed_ts from positions where status='CLOSED' order by closed_ts desc,id desc limit 50"
+                "select p.id,p.side,p.quantity,p.entry_price,p.exit_price,p.exit_reason,p.net_pnl,p.opened_ts,p.closed_ts,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.closed_ts desc,p.id desc limit 50"
             )
+            for row in journal:
+                row["approved_plan"] = e.position_plan(row)
+                row.pop("order_signal")
             return JSONResponse(
                 {
                     "role": role,
@@ -235,6 +252,22 @@ def dashboard_router(get_pilot):
                     "equity": equity,
                     "realized": equity - e.cfg.starting_equity,
                     "unrealized": unrealized,
+                    "active_plan": e.position_plan(pos)
+                    if pos
+                    else e.position_plan({"order_signal": pending["signal"]})
+                    if pending
+                    else None,
+                    "stop_net": (
+                        pos["quantity"]
+                        * (
+                            (pos["current_stop"] - pos["entry_price"])
+                            * (1 if pos["side"] == "LONG" else -1)
+                            - (pos["entry_price"] + pos["current_stop"])
+                            * (e.position_plan(pos) or {}).get("fee", e.cfg.fee_rate)
+                        )
+                    )
+                    if pos
+                    else None,
                     "position": pos,
                     "pending": pending,
                     "cooldown_until": e.cooldown_until(),
@@ -244,7 +277,7 @@ def dashboard_router(get_pilot):
             )
 
     @router.post("/dashboard/preview")
-    def plan(body: Draft, request: Request):
+    def plan(body: TradeDraft, request: Request):
         role = access(request)
         same_origin(request)
         p = pilot()
@@ -260,28 +293,81 @@ def dashboard_router(get_pilot):
                 raise HTTPException(409, "Insufficient closed candle history.")
             upper, _, lower = bands_at([c["close"] for c in closed], len(closed) - 1)
             try:
-                result = preview(
-                    body, e.cfg, e.equity(), upper if body.side == "LONG" else lower
+                result, approved = terms(
+                    body,
+                    e.cfg,
+                    e.equity(),
+                    mark,
+                    upper if body.side == "LONG" else lower,
+                    now,
                 )
+                approved["candle"] = closed[-1]["open_ts"]
             except ValueError as exc:
                 raise HTTPException(422, str(exc))
             blockers = []
             if role != "operator":
                 blockers.append("Viewer access")
-            if (body.side == "LONG" and body.entry > mark) or (
-                body.side == "SHORT" and body.entry < mark
+            if body.order_type == "LIMIT" and (
+                (body.side == "LONG" and body.entry > mark)
+                or (body.side == "SHORT" and body.entry < mark)
             ):
                 blockers.append("Entry is not a resting limit")
             if e.open_position() or e.pending_order():
                 blockers.append("Book occupied")
             if e.cooldown_until() > now:
                 blockers.append("Cooldown active")
+            ticket = None
+            if not blockers:
+                ticket = str(uuid4())
+                tickets[receipt(request, ticket)] = approved
+                if len(tickets) > 256:
+                    tickets.popitem(last=False)
             return JSONResponse(
                 dict(
-                    result, as_of=now, mark=mark, blockers=blockers, preview_only=True
+                    result,
+                    as_of=now,
+                    mark=mark,
+                    blockers=blockers,
+                    preview_only=True,
+                    ticket=ticket,
+                    plan=approved,
                 ),
                 headers=HEADERS,
             )
+
+    @router.post("/dashboard/confirm")
+    def confirm(body: Approval, request: Request):
+        access(request, True)
+        cid = receipt(request, body.ticket)
+        p = pilot()
+        with p.lock, p.feed.lock if p.feed else nullcontext():
+            if not p.engine:
+                raise HTTPException(503, "Paper pilot unavailable")
+
+            def validate():
+                plan = tickets.get(cid)
+                if not plan:
+                    raise ValueError("Unknown preview; review again.")
+                now = p.clock()
+                mark = quote(p, now)
+                if (
+                    mark is None
+                    or not p.candles
+                    or p.candles[-1]["open_ts"] != plan["candle"]
+                ):
+                    raise ValueError(
+                        "Quote or band reference changed or stale; review again."
+                    )
+                return plan, mark, now
+
+            try:
+                r = p.engine.approve(cid, validate)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc))
+            if p.feed and not r["idempotent"]:
+                p.feed.reset_path()
+            tickets.pop(cid, None)
+            return JSONResponse(r, headers=HEADERS)
 
     @router.post("/dashboard/limit")
     def submit(body: Limit, request: Request):

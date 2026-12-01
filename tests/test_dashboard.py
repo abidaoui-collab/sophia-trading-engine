@@ -121,6 +121,189 @@ class Console(unittest.TestCase):
         self.t += 100
         self.assertEqual(call().status_code, 409)
 
+    def review(self, **kw):
+        data = dict(
+            side="LONG",
+            entry=99,
+            stop=96,
+            target=108,
+            mode="price",
+            desired_rr=2,
+            order_type="LIMIT",
+            exit_mode="FIXED",
+        )
+        return self.client.post(
+            "/dashboard/preview", headers=self.h, json=dict(data, **kw)
+        )
+
+    def confirm_plan(self, ticket, **kw):
+        return self.client.post(
+            "/dashboard/confirm",
+            headers=self.h,
+            json=dict({"ticket": ticket, "confirmed": True}, **kw),
+        )
+
+    def test_market_fixed_atomic_recovery_and_retry(self):
+        self.login(self.operator)
+        r = self.review(order_type="MARKET", entry=1).json()
+        a = r["plan"]
+        self.assertEqual(a["entry"], 100)
+        self.assertLessEqual(a["max_risk"], 40)
+        self.assertLessEqual(a["quantity"] * a["high"], 1000)
+        self.assertEqual(
+            self.confirm_plan(r["ticket"], confirmed=False).status_code, 422
+        )
+        self.assertEqual(self.confirm_plan(r["ticket"], target=1).status_code, 422)
+        self.p.state["last_price"] = 100.05
+        first = self.confirm_plan(r["ticket"]).json()
+        self.assertEqual(first["status"], "FILLED")
+        self.assertEqual(self.e.open_position()["entry_price"], 100.05)
+        self.assertEqual(self.confirm_plan(r["ticket"]).json()["idempotent"], True)
+        self.e.close()
+        self.p.start_engine()
+        self.e = self.p.engine
+        self.assertEqual(self.e.position_plan(self.e.open_position()), a)
+        self.e.tick(107, self.t + 1)
+        self.assertEqual(self.e.open_position()["current_stop"], 96)
+        self.e.tick(110, self.t + 2)
+        j = self.client.get("/dashboard/state").json()["journal"][0]
+        self.assertEqual(
+            (j["exit_reason"], j["exit_price"], j["approved_plan"]),
+            ("FIXED_TARGET", 108, a),
+        )
+        self.assertTrue(self.confirm_plan(r["ticket"]).json()["idempotent"])
+        self.assertIsNone(self.review(order_type="MARKET").json()["ticket"])
+
+    def test_short_limit_expiry_restart_fixed_and_gap(self):
+        self.login(self.operator)
+        cfg = dict(side="SHORT", entry=101, stop=103, target=95, expiry_minutes=5)
+        r = self.review(**cfg).json()
+        self.assertEqual(self.confirm_plan(r["ticket"]).json()["status"], "PENDING")
+        self.e.close()
+        self.p.start_engine()
+        self.e = self.p.engine
+        self.assertEqual(self.e.tick(105, self.t + 300)["expired"], 1)
+        for px, reason, exit_px in [(94, "FIXED_TARGET", 95), (106, "STOP", 106)]:
+            self.t += 2000
+            self.p.state["last_tick_at"] = self.t
+            r = self.review(**cfg).json()
+            self.confirm_plan(r["ticket"])
+            self.e.tick(101, self.t + 1)
+            self.e.tick(px, self.t + 2)
+            self.assertEqual(
+                (
+                    self.e.journal()[-1]["exit_reason"],
+                    self.e.journal()[-1]["exit_price"],
+                ),
+                (reason, exit_px),
+            )
+
+    def test_bb_long_short_trail_does_not_exit_at_reference(self):
+        self.login(self.operator)
+        for side, s in [("LONG", 1), ("SHORT", -1)]:
+            r = self.review(
+                side=side,
+                order_type="MARKET",
+                exit_mode="BB_TRAIL",
+                stop=100 - s * 4,
+                target=100 + s,
+                mode="ratio",
+            ).json()
+            self.assertEqual(self.confirm_plan(r["ticket"]).json()["status"], "FILLED")
+            p = self.e.open_position()
+            initial = p["current_stop"]
+            extreme = 100 + s * 10
+            self.e.tick(extreme, self.t + 1, 105, 95)
+            p = self.e.open_position()
+            self.assertEqual(p["trail_stage"], "CROSSED")
+            self.assertGreater(s * (p["current_stop"] - initial), 0)
+            stop = p["current_stop"]
+            self.e.tick(extreme - s * 0.01, self.t + 2)
+            self.assertEqual(self.e.open_position()["current_stop"], stop)
+            self.assertGreater(
+                self.client.get("/dashboard/state").json()["stop_net"], 0
+            )
+            self.e.tick(stop, self.t + 3)
+            self.assertEqual(self.e.journal()[-1]["exit_reason"], "TRAILING_STOP")
+            self.t += 2000
+            self.p.state["last_tick_at"] = self.t
+
+    def test_confirm_fails_closed_on_stale_drift_or_invalid_session(self):
+        self.assertEqual(self.confirm_plan(str(uuid4())).status_code, 401)
+        self.login(self.viewer)
+        self.assertIsNone(self.review().json()["ticket"])
+        self.assertEqual(self.confirm_plan(str(uuid4())).status_code, 403)
+        self.login(self.operator)
+        r = self.review(order_type="MARKET").json()
+        ticket = r["ticket"]
+        self.h["origin"] = "https://elsewhere.test"
+        self.assertEqual(self.confirm_plan(ticket).status_code, 403)
+        self.h["origin"] = "https://desk.test"
+        self.p.state["last_price"] = 102
+        self.assertEqual(self.confirm_plan(ticket).status_code, 409)
+        self.p.state["last_price"] = 100
+        self.t += 10
+        self.p.state["state"] = "FEED_STALE"
+        self.assertEqual(self.confirm_plan(ticket).status_code, 409)
+        self.p.state.update(state="RUNNING", last_tick_at=self.t)
+        self.t += 21
+        self.p.state["last_tick_at"] = self.t
+        self.assertEqual(self.confirm_plan(ticket).status_code, 409)
+        self.login(self.operator)
+        self.assertEqual(self.confirm_plan(ticket).status_code, 409)
+        self.assertEqual(self.e.events(), [])
+
+    def test_competing_approvals_and_idempotent_concurrent_receipts(self):
+        self.login(self.operator)
+        plan = self.review(order_type="MARKET").json()["plan"]
+        other = Engine(self.target, self.p.cfg, self.schema)
+        callback = lambda: (plan, 100, self.t)
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                results = [
+                    pool.submit(e.approve, "desk:race", callback)
+                    for e in (self.e, other)
+                ]
+                self.assertEqual(
+                    sorted(f.result()["idempotent"] for f in results), [False, True]
+                )
+                self.assertEqual(len(self.e.events("ORDER_FILLED")), 1)
+            with self.assertRaises(ValueError):
+                other.approve("desk:competing", callback)
+            self.assertEqual(
+                self.e.s.one("select count(*) as n from positions where status='OPEN'")[
+                    "n"
+                ],
+                1,
+            )
+        finally:
+            other.close()
+
+    def test_new_plan_races_strategy_for_single_slot(self):
+        self.login(self.operator)
+        plan = self.review(order_type="MARKET").json()["plan"]
+        other = Engine(self.target, self.p.cfg, self.schema)
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                new = pool.submit(
+                    self.e.approve, "desk:race-strategy", lambda: (plan, 100, self.t)
+                )
+                old = pool.submit(
+                    other.submit, "strategy-reversal", "SHORT", 103, 107, self.t
+                )
+                try:
+                    accepted = int(new.result()["status"] == "FILLED")
+                except ValueError:
+                    accepted = 0
+                self.assertEqual(accepted + int(old.result()["status"] == "PENDING"), 1)
+                self.assertEqual(
+                    int(bool(self.e.open_position()))
+                    + int(bool(self.e.pending_order())),
+                    1,
+                )
+        finally:
+            other.close()
+
     def test_roles_origin_and_cookie(self):
         self.assertEqual(self.client.get("/dashboard/state").status_code, 401)
         self.assertEqual(self.order().status_code, 401)
