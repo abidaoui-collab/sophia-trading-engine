@@ -26,6 +26,17 @@ h1 em {
   margin: 14px 0 8px;
   color: var(--green);
 }
+.planner .notice[data-blocked] {
+  color: #ffca87;
+}
+#entryRecovery button {
+  margin: 0 4px 6px 0;
+}
+#chartMethod {
+  width: auto;
+  margin: 0;
+  padding: 3px 6px;
+}
 .fine {
   padding-top: 10px;
   border-top: 1px solid var(--line);

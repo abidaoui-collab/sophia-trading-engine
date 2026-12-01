@@ -69,7 +69,12 @@
             ><button id="backBars" aria-label="Earlier candles">←</button
             ><button id="nextBars" aria-label="Later candles">→</button
             ><button id="chartReset">Latest</button>
-            <button class="primary" id="chartTrade" disabled>Take Trade</button
+            <select id="chartMethod" aria-label="Chart paper order type">
+              <option value="LIMIT">Resting limit</option>
+              <option value="MARKET">Immediate market</option>
+            </select>
+            <button class="primary" id="chartTrade" disabled>
+              Review paper trade</button
             ><button id="chartClose" class="danger" hidden>
               Emergency close on chart
             </button>
@@ -127,7 +132,10 @@
             <span class="tag">CONFIRM REQUIRED</span>
           </div>
           <h2>Speedy trade console</h2>
-          <p>Review a server-priced paper order. No exchange execution.</p>
+          <p>
+            Market fills on confirmation at a fresh paper price. A resting limit
+            waits for its price or expires.
+          </p>
           <form id="draftForm">
             <div class="pair">
               <label
@@ -205,6 +213,12 @@
           <p class="notice" id="previewStatus" role="status">
             Drag chart lines or enter prices, then validate.
           </p>
+          <div id="entryRecovery" hidden>
+            <button type="button" id="retryMarket">
+              Preview market instead
+            </button>
+            <button type="button" id="retryLimit"></button>
+          </div>
           <div id="planMetrics"></div>
           <button id="confirmTrade" class="primary" disabled>
             Confirm paper trade

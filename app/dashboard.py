@@ -307,11 +307,16 @@ def dashboard_router(get_pilot):
             blockers = []
             if role != "operator":
                 blockers.append("Viewer access")
-            if body.order_type == "LIMIT" and (
+            non_resting = body.order_type == "LIMIT" and (
                 (body.side == "LONG" and body.entry > mark)
                 or (body.side == "SHORT" and body.entry < mark)
-            ):
-                blockers.append("Entry is not a resting limit")
+            )
+            if non_resting:
+                bound = "below" if body.side == "LONG" else "above"
+                blockers.append(
+                    f"{body.side} limit {body.entry} must be at or {bound} "
+                    f"the server mark of {mark} USDT."
+                )
             if e.open_position() or e.pending_order():
                 blockers.append("Book occupied")
             if e.cooldown_until() > now:
@@ -328,6 +333,7 @@ def dashboard_router(get_pilot):
                     as_of=now,
                     mark=mark,
                     blockers=blockers,
+                    non_resting=non_resting,
                     preview_only=True,
                     ticket=ticket,
                     plan=approved,
