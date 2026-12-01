@@ -102,7 +102,7 @@ class Console(unittest.TestCase):
         self.assertEqual(call(equity=10000000).status_code, 422)
         self.assertEqual(
             call(entry=101, mode="ratio").json()["blockers"],
-            ["Entry is not a resting limit"],
+            ["LONG limit 101.0 must be at or below the server mark of 100 USDT."],
         )
         self.assertEqual(self.e.events(), [])
         self.assertIsNone(self.e.pending_order())
@@ -142,6 +142,21 @@ class Console(unittest.TestCase):
             headers=self.h,
             json=dict({"ticket": ticket, "confirmed": True}, **kw),
         )
+
+    def test_resting_boundary_and_market_recovery_both_sides(self):
+        self.login(self.operator)
+        for side, sign in [("LONG", 1), ("SHORT", -1)]:
+            draft = dict(side=side, stop=100 - sign * 4, target=100 + sign * 8)
+            for delta in (0.000001, 0, -0.000001):
+                response = self.review(**draft, entry=100 + sign * delta).json()
+                self.assertEqual(response["mark"], 100)
+                self.assertEqual(response["non_resting"], delta > 0)
+                self.assertEqual(bool(response["ticket"]), delta <= 0)
+            market = self.review(**draft, entry=100 + sign, order_type="MARKET").json()
+            self.assertTrue(market["ticket"])
+            self.assertEqual(market["plan"]["entry"], 100)
+            self.assertFalse(market["non_resting"])
+            self.assertFalse(self.e.events())
 
     def test_market_fixed_atomic_recovery_and_retry(self):
         self.login(self.operator)

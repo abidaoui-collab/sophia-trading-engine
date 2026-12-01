@@ -12,7 +12,9 @@ const planner = (() => {
     marketKey = "",
     levels = [];
   let approval = null,
-    sending = false;
+    sending = false,
+    savedLimit = null,
+    suggestedEntry = null;
   const colors = { entry: "#86b3ff", stop: "#f59c99", target: "#80deb2" };
   const node = (k) => document.getElementById(k),
     val = (k) => Number(node(k).value);
@@ -31,6 +33,9 @@ const planner = (() => {
   function invalidate(msg = "Draft changed · validate again.") {
     approval = null;
     node("confirmTrade").disabled = true;
+    suggestedEntry = null;
+    node("entryRecovery").hidden = true;
+    delete node("previewStatus").dataset.blocked;
     revision++;
     validatedAt = 0;
     node("planMetrics").replaceChildren();
@@ -57,12 +62,23 @@ const planner = (() => {
   function reset() {
     if (!state?.mark) return;
     const e = state.mark;
-    put("draftEntry", e);
+    savedLimit = null;
+    node("draftEntry").value = e;
     put("draftStop", e * (1 - sign() * 0.04));
     put("draftTarget", e * (1 + sign() * 0.08));
     updateTarget();
     initialized = true;
     invalidate("Drag a draft line, or validate these prices.");
+    charts();
+  }
+  function changeMethod(type) {
+    const entry = node("draftEntry");
+    if (type === "MARKET") savedLimit = entry.value;
+    node("orderType").value = node("chartMethod").value = type;
+    entry.value =
+      type === "MARKET" ? (state?.mark ?? "") : (savedLimit ?? entry.value);
+    updateTarget();
+    invalidate("Order type changed · review the new paper plan.");
     charts();
   }
   function controls(s) {
@@ -367,20 +383,41 @@ const planner = (() => {
         node("confirmTrade").disabled = false;
       }
       if (body.order_type === "MARKET") {
-        put("draftEntry", r.entry);
-        put("draftTarget", r.target);
+        node("draftEntry").value = r.entry;
+        if (mode() !== "price") put("draftTarget", r.target);
         charts();
       }
-      text(
-        "previewStatus",
-        `Validated ${utc(r.as_of)} UTC · snapshot only${r.blockers.length ? " · " + r.blockers.join("; ") : ""}`,
-      );
+      if (!r.ticket) {
+        const long = body.side === "LONG";
+        text("previewStatus", `Cannot confirm · ${r.blockers.join(" · ")}`);
+        node("previewStatus").dataset.blocked = "";
+        if (r.non_resting && r.blockers.length === 1) {
+          // Offer the next cent strictly on the resting side. Recheck if the mark moves.
+          suggestedEntry =
+            (long
+              ? Math.ceil(r.mark * 100) - 1
+              : Math.floor(r.mark * 100) + 1) / 100;
+          node("retryLimit").hidden =
+            suggestedEntry <= 0 || suggestedEntry > 1e9;
+          text("retryLimit", `Preview limit at ${suggestedEntry}`);
+          node("entryRecovery").hidden = false;
+          return;
+        }
+      } else {
+        text(
+          "previewStatus",
+          `Ready to confirm ${r.plan.side} ${r.plan.order_type} · server mark ${r.mark} USDT · valid for 30 seconds. Nothing placed yet.`,
+        );
+      }
       fields("planMetrics", [
         [
           "Order",
           `${r.plan.side} ${r.plan.order_type} · ${r.plan.order_type === "LIMIT" ? r.plan.expiry_minutes + " min" : "fresh mark"}`,
         ],
-        ["Approved fill window", `${fmt(r.plan.low)} – ${fmt(r.plan.high)}`],
+        [
+          r.ticket ? "Approved fill window" : "Estimated fill window",
+          `${fmt(r.plan.low)} – ${fmt(r.plan.high)}`,
+        ],
         [
           "Stop / exit",
           `${fmt(r.stop)} · ${r.plan.exit_mode === "FIXED" ? "fixed TP" : "BB trail; no TP"}`,
@@ -454,7 +491,20 @@ const planner = (() => {
     };
     node("confirmTrade").onclick = confirmPlan;
     node("chartClose").onclick = () => node("close").click();
-    node("orderType").onchange = reset;
+    node("orderType").onchange = node("chartMethod").onchange = (e) =>
+      changeMethod(e.target.value);
+    node("retryMarket").onclick = (e) => {
+      changeMethod("MARKET");
+      validate(e);
+    };
+    node("retryLimit").onclick = (e) => {
+      if (suggestedEntry === null) return;
+      node("draftEntry").value = suggestedEntry;
+      updateTarget();
+      invalidate();
+      charts();
+      validate(e);
+    };
     node("zoomIn").onclick = () => zoom(0.7);
     node("zoomOut").onclick = () => zoom(1.5);
     node("backBars").onclick = () => {
