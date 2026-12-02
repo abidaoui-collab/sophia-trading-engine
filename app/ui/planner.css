@@ -6,6 +6,69 @@ h1 em {
   letter-spacing: 0.04em;
   vertical-align: middle;
 }
+.draft-summary {
+  margin: 12px 0;
+  padding: 12px 14px;
+  background: #10211f;
+  border: 1px solid #35554c;
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.summary-head,
+.summary-pair,
+.summary-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.summary-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.summary-head span {
+  font:
+    11px ui-monospace,
+    monospace;
+  color: #bed2c9;
+}
+.summary-pair,
+.summary-grid {
+  margin-top: 10px;
+  color: #b3c6c0;
+  font-size: 12px;
+}
+.summary-pair b,
+.summary-grid b {
+  display: block;
+  color: #e5eee9;
+  overflow-wrap: anywhere;
+}
+.summary-pair b {
+  font-size: 24px;
+  line-height: 1.15;
+}
+.summary-pair div:last-child b {
+  color: #8de5b9;
+}
+.summary-grid b {
+  font-size: 15px;
+}
+.draft-summary p {
+  margin: 9px 0 0;
+  font-size: 12px;
+  color: #bccfc6;
+}
+.console-summary {
+  display: none;
+}
+@media (max-width: 820px) {
+  .console-summary {
+    display: block;
+  }
+}
 .panel.journal {
   grid-column: 1 / -1;
   min-width: 0;

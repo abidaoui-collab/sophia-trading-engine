@@ -20,6 +20,23 @@
         <button class="quiet">Sign out</button>
       </form>
     </header>
+    <template id="draftSummaryTemplate">
+      <div class="summary-head">
+        <strong>Draft economics</strong
+        ><span data-stat="source">Local estimate · awaiting account</span>
+      </div>
+      <div class="summary-pair">
+        <div>Gross R:R<b data-stat="gross">—</b></div>
+        <div>Net R:R · after fees<b data-stat="net">—</b></div>
+      </div>
+      <div class="summary-grid">
+        <div>Net P&amp;L at target<b data-stat="reward">—</b></div>
+        <div>Max planned risk<b data-stat="risk">—</b></div>
+        <div>Paper quantity<b data-stat="qty">—</b></div>
+        <div>Posted margin<b data-stat="margin">—</b></div>
+      </div>
+      <p data-stat="note">Drag a draft line or enter prices.</p>
+    </template>
     <main>
       <div class="eyebrow">WORKSPACE <span>/</span> STRATEGY PILOT</div>
       <div class="title">
@@ -92,6 +109,10 @@
               aria-label="Paper trade financial labels"
             ></aside>
           </div>
+          <div
+            class="draft-summary chart-summary"
+            aria-label="Live draft estimates"
+          ></div>
           <div class="legend oscillator">
             <i class="rs"></i>RSI 14 <i class="sma"></i>RSI-SMA 14
           </div>
@@ -139,7 +160,11 @@
             <div class="eyebrow">02 <span>/</span> PAPER EXECUTION</div>
             <span class="tag">CONFIRM REQUIRED</span>
           </div>
-          <h2>Speedy trade console</h2>
+          <h2>Sophia Trade Console</h2>
+          <div
+            class="draft-summary console-summary"
+            aria-label="Local draft estimates"
+          ></div>
           <p>
             Market fills on confirmation at a fresh paper price. A resting limit
             waits for its price or expires.

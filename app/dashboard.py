@@ -218,10 +218,18 @@ def dashboard_router(get_pilot):
         role = access(request)
         p = pilot()
         with p.lock:
-            e, now, candles = p.engine, p.clock(), p.candles or []
+            e, candles = p.engine, p.candles or []
             if not e:
                 raise HTTPException(503, "Paper pilot unavailable")
             pos, pending, equity = e.open_position(), e.pending_order(), e.equity()
+            journal = e.s.all(
+                "select p.id,p.order_id,p.side,p.quantity,p.entry_price,p.exit_price,p.exit_reason,p.net_pnl,p.opened_ts,p.closed_ts,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.closed_ts desc,p.id desc limit 50"
+            )
+            diary = e.s.all(
+                "select ts,kind,details,order_id from events order by id desc limit 40"
+            )
+            # Date the snapshot and test freshness after potentially slow database reads.
+            now = p.clock()
             mark = quote(p, now)
             unrealized = (
                 (mark - pos["entry_price"])
@@ -233,9 +241,6 @@ def dashboard_router(get_pilot):
                 else 0
             )
             gates = evaluate(candles, detail=True)
-            journal = e.s.all(
-                "select p.id,p.order_id,p.side,p.quantity,p.entry_price,p.exit_price,p.exit_reason,p.net_pnl,p.opened_ts,p.closed_ts,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.closed_ts desc,p.id desc limit 50"
-            )
             for row in journal:
                 row["approved_plan"] = e.position_plan(row)
                 row.pop("order_signal")
@@ -261,9 +266,7 @@ def dashboard_router(get_pilot):
                     )
                     if pos and (a := e.position_plan(pos)) and a.get("version") == 2
                     else None,
-                    "diary": e.s.all(
-                        "select ts,kind,details,order_id from events order by id desc limit 40"
-                    ),
+                    "diary": diary,
                     "gates": gates["checks"] if gates else {},
                     "equity": equity,
                     "realized": equity - e.cfg.starting_equity,
@@ -286,7 +289,9 @@ def dashboard_router(get_pilot):
                     else None,
                     "position": pos,
                     "pending": pending,
-                    "cooldown_until": e.cooldown_until(),
+                    "cooldown_until": journal[0]["closed_ts"] + e.cfg.cooldown_seconds
+                    if journal and e.cfg.cooldown_seconds
+                    else 0,
                     "journal": journal,
                 },
                 headers=HEADERS,

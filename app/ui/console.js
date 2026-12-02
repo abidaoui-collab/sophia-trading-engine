@@ -289,24 +289,41 @@ async function refresh() {
   try {
     const r = await fetch("/dashboard/state", {
       cache: "no-store",
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
     });
     if (r.status === 401) {
       location.replace("/dashboard/login");
       return;
     }
-    if (!r.ok) throw new Error();
+    if (!r.ok) throw Error(`Dashboard returned HTTP ${r.status}`);
     render(await r.json());
-  } catch {
-    state = null;
-    planner.offline();
+  } catch (err) {
+    // Keep the last authenticated snapshot for local drafts only; never treat it as live.
+    if (state)
+      state = {
+        ...state,
+        fresh: false,
+        mark: null,
+        net_live: null,
+        unrealized: null,
+      };
+    const msg =
+      err.name === "TimeoutError"
+        ? "Dashboard refresh timed out"
+        : err.message.startsWith("Dashboard returned HTTP")
+          ? err.message
+          : "Dashboard refresh failed";
+    planner.offline(`${msg} · review locked.`);
+    $("cancelPending").disabled = true;
+    text("mark", "—");
+    text("unrealized", "—");
     availability();
     text("status", "Disconnected");
     $("status").className = "status";
     $("warning").hidden = false;
     text(
       "warning",
-      "Pilot unavailable. Displayed values are not current; execution is locked.",
+      `${msg}. Retrying automatically; local estimates use the last account snapshot. Trading is locked.`,
     );
   }
 }
