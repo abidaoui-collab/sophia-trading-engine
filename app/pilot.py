@@ -55,6 +55,8 @@ class Pilot:
     def start_engine(self):
         self.engine = Engine(self.target, self.cfg, self.schema)
         pos, pend = self.engine.open_position(), self.engine.pending_order()
+        if pos or pend:
+            self.engine.feed_gap(self.clock(), 'Pilot resumed; continuity not verified')
         self.state["recovered"] = {"open_position": bool(pos), "pending_order": bool(pend),
                                    "closed_trades": len(self.engine.journal())}
 
@@ -85,13 +87,18 @@ class Pilot:
         candles = self._band_reference(now)
         if candles is None:
             self.state.update(state="BAND_REFERENCE_STALE", error="no current completed 4H candle data; not acting")
+            self.engine.feed_gap(now, 'Completed band unavailable')
             self._log_state("BAND_REFERENCE_STALE")
             return None
         if self.feed:
             prices, status = self.feed.drain()
+            previous = self.state.get('feed') or {}
             self.state["feed"] = self.feed.snapshot()
+            if any(self.state['feed'].get(k,0) > previous.get(k,0) for k in ('disconnects','compressed','silences')):
+                self.engine.feed_gap(now, 'Stream interrupted or path compressed')
             if status != "OK":
                 self.state.update(state="FEED_" + status, error="price feed not fresh; not acting (fail closed)")
+                self.engine.feed_gap(now, 'Feed '+status)
                 self._log_state("FEED_" + status)
                 return None
         else:

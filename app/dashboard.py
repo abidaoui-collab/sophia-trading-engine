@@ -1,5 +1,7 @@
 """Same-origin paper console. The journal credential can view but can never trade."""
 
+import csv
+import io
 import hashlib
 import hmac
 import math
@@ -14,12 +16,19 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from datetime import datetime, timezone, timedelta
+from fastapi.responses import (
+    StreamingResponse,
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from .pilot import BAND_GRACE, FOUR_H
 from .planner import swings
-from .trade import TradeDraft, terms
+from . import observations
+from .trade import TradeDraft, terms, liquidation
 from .strategy import bands_at, evaluate, rsi_series, sma_series
 
 ASSETS = Path(__file__).with_name("ui")
@@ -225,7 +234,7 @@ def dashboard_router(get_pilot):
             )
             gates = evaluate(candles, detail=True)
             journal = e.s.all(
-                "select p.id,p.side,p.quantity,p.entry_price,p.exit_price,p.exit_reason,p.net_pnl,p.opened_ts,p.closed_ts,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.closed_ts desc,p.id desc limit 50"
+                "select p.id,p.order_id,p.side,p.quantity,p.entry_price,p.exit_price,p.exit_reason,p.net_pnl,p.opened_ts,p.closed_ts,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.closed_ts desc,p.id desc limit 50"
             )
             for row in journal:
                 row["approved_plan"] = e.position_plan(row)
@@ -242,12 +251,19 @@ def dashboard_router(get_pilot):
                     "series": chart(candles),
                     "swings": swings(candles, now),
                     "fee_rate": e.cfg.fee_rate,
-                    "diary": e.s.all(
-                        "select ts,kind,details from events where order_id=? order by id desc limit 16",
-                        (pos["order_id"] if pos else pending["id"],),
+                    "net_live": e.net_at(pos, mark) if pos and mark else None,
+                    "liquidation": liquidation(
+                        pos["entry_price"],
+                        pos["side"],
+                        a["leverage"],
+                        a["fee"],
+                        a["maintenance"],
                     )
-                    if pos or pending
-                    else [],
+                    if pos and (a := e.position_plan(pos)) and a.get("version") == 2
+                    else None,
+                    "diary": e.s.all(
+                        "select ts,kind,details,order_id from events order by id desc limit 40"
+                    ),
                     "gates": gates["checks"] if gates else {},
                     "equity": equity,
                     "realized": equity - e.cfg.starting_equity,
@@ -275,6 +291,94 @@ def dashboard_router(get_pilot):
                 },
                 headers=HEADERS,
             )
+
+    def journal_position(e, pid):
+        pos = e.s.one("select id,order_id,net_pnl from positions where id=?", (pid,))
+        if not pos:
+            raise HTTPException(404, "Paper position not found")
+        return pos
+
+    def points(e, pid, after, end):
+        return e.s.all(
+            "select id,ts,price,net,equity_pct from pnl_path where position_id=? and id>? and id<=? order by id limit 500",
+            (pid, after, end),
+        )
+
+    @router.get("/dashboard/journal/{pid}/path")
+    def path(pid: int, request: Request, after: int = 0):
+        access(request)
+        p = pilot()
+        with p.lock:
+            e = p.engine
+            pos = journal_position(e, pid)
+            batch = points(e, pid, after, 2**63 - 1)
+            # Only persisted monitor marks; never infer a path from historical fills.
+            diary = e.s.all(
+                "select ts,kind,details from events where order_id=? order by id desc limit 100",
+                (pos["order_id"],),
+            )
+            return JSONResponse(
+                dict(
+                    diary=diary,
+                    **observations.stats(e.s, pos),
+                    points=batch,
+                    next_cursor=batch[-1]["id"] if len(batch) == 500 else None,
+                ),
+                headers=HEADERS,
+            )
+
+    @router.get("/dashboard/journal/{pid}/path.csv")
+    def export(pid: int, request: Request):
+        access(request)
+        p = pilot()
+        with p.lock:
+            pos = journal_position(p.engine, pid)
+            end = (
+                p.engine.s.one(
+                    "select max(id) as id from pnl_path where position_id=?", (pid,)
+                )["id"]
+                or 0
+            )
+            gap = observations.stats(p.engine.s, pos)["gap"]
+
+        def rows():
+            yield "position_id,monitor_time_riyadh,price_usdt,estimated_net_usd,equity_pct,known_gap\r\n"
+            cursor = 0
+            while cursor < end:
+                with p.lock:
+                    batch = points(p.engine, pid, cursor, end)
+                if not batch:
+                    break
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                for r in batch:
+                    stamp = datetime.fromtimestamp(
+                        r["ts"], timezone(timedelta(hours=3))
+                    ).isoformat()
+                    writer.writerow(
+                        (pid, stamp, r["price"], r["net"], r["equity_pct"], int(gap))
+                    )
+                yield buf.getvalue()
+                cursor = batch[-1]["id"]
+
+        return StreamingResponse(
+            rows(),
+            media_type="text/csv",
+            headers={
+                **HEADERS,
+                "Content-Disposition": f'attachment; filename="sophia-{pid}-observed.csv"',
+            },
+        )
+
+    @router.post("/dashboard/orders/{oid}/cancel")
+    def cancel(oid: int, request: Request):
+        access(request, True)
+        p = pilot()
+        with p.lock:
+            try:
+                return p.engine.cancel(oid, p.clock())
+            except ValueError as exc:
+                raise HTTPException(409, str(exc))
 
     @router.post("/dashboard/preview")
     def plan(body: TradeDraft, request: Request):
