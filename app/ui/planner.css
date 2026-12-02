@@ -61,12 +61,12 @@ h1 em {
   font-size: 12px;
   color: #bccfc6;
 }
-.console-summary {
-  display: none;
+.chart-summary {
+  grid-column: 1/-1;
 }
-@media (max-width: 820px) {
-  .console-summary {
-    display: block;
+@media (min-width: 821px) {
+  .chart-summary {
+    display: none;
   }
 }
 .panel.journal {
@@ -78,6 +78,94 @@ h1 em {
   grid-template-columns: minmax(0, 1fr) 144px;
   gap: 6px;
   align-items: start;
+}
+.market.panel {
+  align-self: start;
+  background: #0c172a;
+  border-color: #293b56;
+}
+.market canvas {
+  background: #0a1629;
+}
+.market .legend {
+  flex-wrap: wrap;
+}
+.market .legend .regime {
+  display: inline-block;
+  background: #172b43;
+  color: #c4d8ef;
+  border: 1px solid #35516c;
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+.date-axis {
+  display: flex;
+  justify-content: space-between;
+  padding: 4px 60px 6px 0;
+  color: #b7cde4;
+  font:
+    11px/1.4 ui-monospace,
+    monospace;
+}
+.rsi-pane {
+  min-width: 0;
+  border-top: 1px solid #2a425e;
+  padding-top: 10px;
+}
+.rsi-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rsi-heading small,
+.rsi-key small {
+  color: #a2bbd5;
+}
+.rsi-key {
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  color: #c3d3e5;
+  align-self: stretch;
+  padding: 10px;
+  background: #102139;
+}
+.rsi-key small {
+  display: block;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+.rsi-key div {
+  padding: 4px 0 8px;
+}
+.rsi-key b {
+  display: block;
+  font-size: 17px;
+}
+#rsiValue {
+  color: #35e3c7;
+}
+#avgValue {
+  color: #bf93ff;
+}
+@media (max-width: 640px) {
+  .rsi-key {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .rsi-key small {
+    display: none;
+  }
+  .rsi-key div {
+    padding: 0;
+  }
+  .rsi-key b {
+    display: inline;
+    margin-left: 5px;
+  }
 }
 .plot-wrap {
   min-width: 0;
@@ -203,7 +291,7 @@ h1 em {
   cursor: crosshair;
 }
 .market #rsiChart {
-  height: 116px;
+  height: 232px;
   cursor: crosshair;
 }
 .annotations {
@@ -263,7 +351,7 @@ h1 em {
     height: 180px;
   }
   .market #rsiChart {
-    height: 105px;
+    height: 210px;
   }
   .toolbar button {
     min-height: 34px;

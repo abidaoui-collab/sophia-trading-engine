@@ -77,7 +77,12 @@
           </div>
           <div class="legend">
             <i class="bb"></i>BB 20, 2 <i class="sma"></i>SMA 99
-            <span>Closed candles</span>
+            <span
+              class="regime"
+              id="regime"
+              title="Latest closed 4H candle versus SMA99. Display only; not an entry signal."
+              >Regime · awaiting SMA99</span
+            >
           </div>
           <div class="toolbar" aria-label="Chart window">
             <button id="zoomOut" aria-label="Zoom out">−</button
@@ -103,23 +108,51 @@
                 id="priceChart"
                 aria-label="4-hour ETH candlesticks, Bollinger bands and SMA99"
               ></canvas>
+              <div
+                class="date-axis"
+                id="priceDates"
+                aria-label="4-hour candle dates in UTC"
+              ></div>
             </div>
             <aside
               id="priceRail"
               aria-label="Paper trade financial labels"
             ></aside>
+            <div
+              class="draft-summary chart-summary"
+              aria-label="Live draft estimates"
+            ></div>
+            <div class="rsi-pane">
+              <div class="rsi-heading">
+                <strong>Relative strength</strong
+                ><small id="rsiTime">Closed 4H</small>
+              </div>
+              <div class="toolbar" aria-label="RSI vertical scale">
+                <b id="rsiRange">0–100</b
+                ><button id="rsiOut" aria-label="Zoom RSI out">−</button
+                ><button id="rsiIn" aria-label="Zoom RSI in">+</button
+                ><button
+                  id="rsiFit"
+                  title="Fit both RSI traces in the visible candles"
+                >
+                  Fit</button
+                ><button id="rsiReset" title="Restore 0–100 scale">
+                  Reset
+                </button>
+              </div>
+              <canvas
+                id="rsiChart"
+                aria-label="Wilder RSI14 and RSI-SMA14. Default scale 0, 25, 50, 75, 100. Strategy thresholds 30 and 70."
+              ></canvas>
+            </div>
+            <aside class="rsi-key">
+              <small>OSCILLATORS</small>
+              <div>RSI14<b id="rsiValue">—</b></div>
+              <div>RSI-SMA14<b id="avgValue">—</b></div>
+              <small>STRATEGY LEVELS</small>
+              <div>30 / 70 · dashed</div>
+            </aside>
           </div>
-          <div
-            class="draft-summary chart-summary"
-            aria-label="Live draft estimates"
-          ></div>
-          <div class="legend oscillator">
-            <i class="rs"></i>RSI 14 <i class="sma"></i>RSI-SMA 14
-          </div>
-          <canvas
-            id="rsiChart"
-            aria-label="Wilder RSI14 and its 14-period simple moving average"
-          ></canvas>
           <div class="foot">
             <span id="range">Awaiting candles</span><span>UTC</span>
           </div>

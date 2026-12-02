@@ -65,6 +65,59 @@ $("tabs").onclick = (e) => {
     b.setAttribute("aria-pressed", String(b === e.target));
   readiness();
 };
+// View-only scale; never changes the time window or the price viewport.
+let rsiBounds = [0, 100];
+function setRsiScale(center, span) {
+  span = Math.min(100, Math.max(10, span));
+  const low = Math.max(0, Math.min(100 - span, center - span / 2));
+  rsiBounds = [low, low + span];
+  charts();
+}
+function zoomRsi(factor) {
+  const [lo, hi] = rsiBounds;
+  setRsiScale((lo + hi) / 2, (hi - lo) * factor);
+}
+$("rsiIn").onclick = () => zoomRsi(0.75);
+$("rsiOut").onclick = () => zoomRsi(4 / 3);
+$("rsiReset").onclick = () => setRsiScale(50, 100);
+$("rsiFit").onclick = () => {
+  const values = planner
+    .windowBars(state?.series || [])
+    .flatMap((b) => [b.rsi, b.avg])
+    .filter(Number.isFinite);
+  if (!values.length) return;
+  const lo = Math.min(...values),
+    hi = Math.max(...values);
+  setRsiScale((hi + lo) / 2, 1.15 * (hi - lo));
+};
+function shadeBands(c, data, x, y) {
+  // Outer 1–2 standard-deviation zones of the existing BB(20,2), not new signals.
+  for (const [key, color] of [
+    ["upper", "rgba(157,133,239,.21)"],
+    ["lower", "rgba(46,196,196,.19)"],
+  ]) {
+    let start = 0;
+    for (let i = 0; i <= data.length; i++) {
+      if (
+        i < data.length &&
+        Number.isFinite(data[i][key]) &&
+        Number.isFinite(data[i].middle)
+      )
+        continue;
+      if (i > start) {
+        c.beginPath();
+        c.moveTo(x(start), y(data[start][key]));
+        for (let j = start + 1; j < i; j++) c.lineTo(x(j), y(data[j][key]));
+        for (let j = i - 1; j >= start; j--)
+          c.lineTo(x(j), y((data[j][key] + data[j].middle) / 2));
+        c.closePath();
+        c.fillStyle = color;
+        c.fill();
+      }
+      start = i + 1;
+    }
+  }
+}
 function draw(id, data, osc = false) {
   const el = $(id),
     w = el.clientWidth,
@@ -74,13 +127,13 @@ function draw(id, data, osc = false) {
   el.height = Math.round(h * dpr);
   const c = el.getContext("2d");
   c.scale(dpr, dpr);
-  c.font = "10px monospace";
+  c.font = "12px system-ui, sans-serif";
   if (!data?.length) {
     c.fillStyle = "#a1aeb8";
     c.fillText("Awaiting completed 4H candles", 10, h / 2);
     return;
   }
-  const plot = w - 46,
+  const plot = w - 60,
     step = plot / data.length,
     x = (i) => (i + 0.5) * step;
   const series = osc
@@ -91,7 +144,8 @@ function draw(id, data, osc = false) {
   );
   let lo = osc ? 0 : Math.min(...vals),
     hi = osc ? 100 : Math.max(...vals);
-  if (!osc) [lo, hi] = planner.viewport([lo, hi]);
+  if (osc) [lo, hi] = rsiBounds;
+  else [lo, hi] = planner.viewport([lo, hi]);
   const y = (v) => 5 + ((hi - v) / (hi - lo || 1)) * (h - 12);
   function line(x1, y1, x2, y2, col) {
     c.strokeStyle = col;
@@ -100,17 +154,36 @@ function draw(id, data, osc = false) {
     c.lineTo(x2, y2);
     c.stroke();
   }
-  for (const v of osc
-    ? [30, 70]
-    : [0, 0.25, 0.5, 0.75, 1].map((k) => lo + (hi - lo) * k)) {
-    line(0, y(v), plot, y(v), "#29333a");
-    c.fillStyle = "#9cabb5";
-    c.fillText(v.toFixed(0), plot + 5, Math.max(10, y(v) + 3));
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    const v = lo + (hi - lo) * f;
+    line(0, y(v), plot, y(v), "#233b56");
+    c.fillStyle = "#c4d5e6";
+    c.fillText(
+      osc ? String(+v.toFixed(1)) : v.toFixed(2),
+      plot + 5,
+      Math.min(h - 2, Math.max(10, y(v) + 3)),
+    );
   }
+  if (osc) {
+    for (const v of [30, 70])
+      if (v >= lo && v <= hi) {
+        c.setLineDash([4, 5]);
+        line(0, y(v), plot, y(v), "#9f8767");
+        c.setLineDash([]);
+        c.fillStyle = "#e3c59b";
+        c.fillText(String(v), 5, Math.max(11, y(v) - 3));
+      }
+  } else {
+    shadeBands(c, data, x, y);
+  }
+  c.save();
+  c.beginPath();
+  c.rect(0, 0, plot, h);
+  c.clip();
   if (!osc) {
     for (let i = 0; i < data.length; i++) {
       const d = data[i],
-        col = d.close >= d.open ? "#7bd5b1" : "#df8b8f";
+        col = d.close >= d.open ? "#2ed6ba" : "#f3677a";
       line(x(i), y(d.high), x(i), y(d.low), col);
       c.fillStyle = col;
       c.fillRect(
@@ -123,8 +196,8 @@ function draw(id, data, osc = false) {
   }
   for (const [k, col] of osc
     ? [
-        ["rsi", "#b9a3f4"],
-        ["avg", "#ecb77d"],
+        ["rsi", "#35e3c7"],
+        ["avg", "#bf93ff"],
       ]
     : [
         ["upper", "#83aefb"],
@@ -147,6 +220,7 @@ function draw(id, data, osc = false) {
     });
     c.stroke();
   }
+  c.restore();
   planner.overlays(c, data, osc, plot, h, x, y, lo, hi);
 }
 function charts() {
@@ -154,6 +228,31 @@ function charts() {
   planner.readout(d);
   draw("priceChart", d);
   draw("rsiChart", d, true);
+  text("rsiRange", rsiBounds.map((n) => +n.toFixed(1)).join("–"));
+  const dates = $("priceDates"),
+    n = $("priceChart").clientWidth > 400 ? 4 : 3;
+  const ticks = d.length
+    ? Array.from({ length: n }, (_, i) =>
+        utc(d[Math.round(((d.length - 1) * i) / (n - 1))].open_ts).slice(5, 16),
+      )
+    : [];
+  if (dates.dataset.window !== ticks.join("|")) {
+    dates.dataset.window = ticks.join("|");
+    dates.replaceChildren(
+      ...ticks.map((t) => {
+        const el = document.createElement("span");
+        el.textContent = t;
+        return el;
+      }),
+    );
+  }
+  const last = state?.series.at(-1);
+  text(
+    "regime",
+    !Number.isFinite(last?.sma)
+      ? "Regime · awaiting SMA99"
+      : `Regime · close ${last.close > last.sma ? "above" : last.close < last.sma ? "below" : "at"} SMA99`,
+  );
   text(
     "range",
     d.length
