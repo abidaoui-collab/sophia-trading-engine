@@ -466,7 +466,16 @@ const planner = (() => {
     c.restore();
   }
   function readout(d) {
-    const b = d[cursor?.i];
+    const b = d[cursor?.i],
+      reading = b || d.at(-1);
+    text("rsiValue", fmt(reading?.rsi));
+    text("avgValue", fmt(reading?.avg));
+    text(
+      "rsiTime",
+      reading
+        ? `${b ? "Crosshair" : "Window close"} · ${utc(reading.open_ts)} UTC`
+        : "Awaiting candles",
+    );
     text(
       "inspectBar",
       b
@@ -735,7 +744,8 @@ const planner = (() => {
         "wheel",
         (e) => {
           e.preventDefault();
-          zoom(e.deltaY > 0 ? 1.25 : 0.8);
+          if (osc) zoomRsi(e.deltaY > 0 ? 4 / 3 : 0.75);
+          else zoom(e.deltaY > 0 ? 1.25 : 0.8);
         },
         { passive: false },
       );
@@ -829,7 +839,7 @@ const planner = (() => {
     readout,
     controls,
     offline(message) {
-      marketKey='offline';
+      marketKey = "offline";
       invalidate(message);
       node("chartTrade").disabled = true;
       node("chartClose").disabled = true;
