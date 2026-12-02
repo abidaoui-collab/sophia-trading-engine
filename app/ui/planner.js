@@ -8,6 +8,7 @@ const planner = (() => {
     pinned = null;
   let initialized = false,
     revision = 0,
+    expiryTimer,
     validatedAt = 0,
     marketKey = "",
     levels = [];
@@ -31,6 +32,7 @@ const planner = (() => {
       .filter(([, v]) => v > 0);
   }
   function invalidate(msg = "Draft changed · validate again.") {
+    clearTimeout(expiryTimer);
     approval = null;
     node("confirmTrade").disabled = true;
     suggestedEntry = null;
@@ -39,10 +41,84 @@ const planner = (() => {
     revision++;
     validatedAt = 0;
     node("planMetrics").replaceChildren();
+    if (!state?.fresh && msg === "Draft changed · validate again.")
+      msg = "Local estimate only · fresh dashboard required for review.";
     text("previewStatus", msg);
     rail();
   }
+  const summaries = [...document.querySelectorAll(".draft-summary")].map(
+    (el) => {
+      el.append(node("draftSummaryTemplate").content.cloneNode(true));
+      return Object.fromEntries(
+        [...el.querySelectorAll("[data-stat]")].map((n) => [n.dataset.stat, n]),
+      );
+    },
+  );
+  // Indicative math only. Never produces a ticket or submits an order.
+  function draftEconomics() {
+    const e = val("draftEntry"),
+      sl = val("draftStop"),
+      t = val("draftTarget"),
+      d = sign(),
+      lev = val("leverage"),
+      eq = state?.equity,
+      f = state?.fee_rate;
+    const w = node("orderType").value === "MARKET" ? 0.001 : 0,
+      adverse = e * (1 + d * w),
+      high = e * (1 + w),
+      low = e * (1 - w);
+    const unitRisk = Math.abs(adverse - sl) + f * (adverse + sl),
+      loss = d * (e - sl) + f * (e + sl),
+      gross = d * (t - e),
+      reward = gross - f * (e + t);
+    const size =
+      Math.floor(
+        1e6 *
+          Math.min(
+            (((eq * val("allocation")) / 100) * lev) / high,
+            (eq * 0.04) / unitRisk,
+          ),
+      ) / 1e6;
+    const valid =
+      e > 0 &&
+      sl > 0 &&
+      (d === 1 ? sl < low : sl > high) &&
+      size > 0 &&
+      Number.isFinite(size);
+    const targetValid = t > 0 && (d === 1 ? t > high : t < low);
+    const qty = valid ? size : NaN,
+      pair = (n) =>
+        Number.isFinite(n) ? `${money(n)} · ${fmt((n / eq) * 100)}%` : "—";
+    const rr = (n) => (Number.isFinite(n) ? `${n.toFixed(2)}R` : "—");
+    const basis =
+      mode() === "band"
+        ? "Opposite BB"
+        : mode() === "ratio"
+          ? "Desired net R:R"
+          : "Custom price";
+    const values = {
+      source: state?.fresh
+        ? "Local estimate · not approval"
+        : state
+          ? "Local estimate · last snapshot · review locked"
+          : "Local estimate · awaiting account",
+      gross: rr(valid && targetValid ? gross / (d * (e - sl)) : NaN),
+      net: rr(valid && targetValid ? reward / loss : NaN),
+      qty: valid ? `${qty.toFixed(6)} ETH` : "—",
+      margin: money((qty * e) / lev),
+      risk: pair(qty * unitRisk),
+      reward: pair(targetValid ? qty * reward : NaN),
+      note: `${basis} · ${node("exitMode").value === "BB_TRAIL" ? "BB trailing: reference only, no take-profit order." : "Fixed exit: target executes only after confirmation."}`,
+    };
+    if (!valid || !targetValid)
+      values.note += " Check entry, stop and target direction.";
+    for (const nodes of summaries)
+      for (const [k, v] of Object.entries(values))
+        if (nodes[k].textContent !== v) nodes[k].textContent = v;
+    return qty;
+  }
   function rail() {
+    const estimate = draftEconomics();
     if (!state) return;
     const p = state.position,
       o = state.pending,
@@ -69,22 +145,7 @@ const planner = (() => {
         state.equity,
       fee = a?.fee ?? state.fee_rate;
     const lev = a?.leverage ?? (p || o ? 1 : val("leverage"));
-    const market = node("orderType").value === "MARKET",
-      high = e * (market ? 1.001 : 1),
-      adverse = e * (market ? 1 + dir * 0.001 : 1);
-    const estimate =
-      Math.floor(
-        1e6 *
-          Math.min(
-            (((eq * val("allocation")) / 100) * lev) / high,
-            (eq * 0.04) / (Math.abs(adverse - sl) + fee * (adverse + sl)),
-          ),
-      ) / 1e6;
-    const q =
-      p?.quantity ??
-      o?.quantity ??
-      a?.quantity ??
-      (state.fresh && (e - sl) * dir > 0 && estimate > 0 ? estimate : NaN);
+    const q = p?.quantity ?? o?.quantity ?? a?.quantity ?? estimate;
     const net = (px) => q * (dir * (px - e) - fee * (px + e));
     const financial = (v) =>
       Number.isFinite(v)
@@ -153,7 +214,9 @@ const planner = (() => {
       e = val("draftEntry"),
       s = val("draftStop"),
       f = state?.fee_rate,
-      dir = sign();
+      dir = sign(),
+      adverse =
+        e * (node("orderType").value === "MARKET" ? 1 + dir * 0.001 : 1);
     node("draftEntry").readOnly = node("orderType").value === "MARKET";
     node("planExpiry").disabled = node("draftEntry").readOnly;
     node("draftTarget").readOnly = m !== "price";
@@ -161,7 +224,8 @@ const planner = (() => {
     if (m === "ratio")
       put(
         "draftTarget",
-        (e * (dir + f) + val("draftRR") * (Math.abs(e - s) + f * (e + s))) /
+        (adverse * (dir + f) +
+          val("draftRR") * (Math.abs(adverse - s) + f * (adverse + s))) /
           (dir - f),
       );
   }
@@ -467,10 +531,11 @@ const planner = (() => {
   }
   async function validate(e) {
     e.preventDefault();
-    if (sending) return;
+    if (sending || !state?.fresh) return;
     if (!node("draftForm").reportValidity()) return;
     invalidate("Validating against the pilot…");
-    const version = revision;
+    const version = revision,
+      started = performance.now();
     const body = {
       side: node("draftSide").value,
       entry: val("draftEntry"),
@@ -505,6 +570,17 @@ const planner = (() => {
         );
       validatedAt = r.as_of;
       if (r.ticket) {
+        const remaining =
+          (r.plan.deadline - r.plan.issued) * 1000 -
+          (performance.now() - started);
+        if (remaining <= 0) {
+          invalidate("Review expired in transit · review again.");
+          return;
+        }
+        expiryTimer = setTimeout(
+          () => invalidate("Review expired · review again."),
+          remaining,
+        );
         approval = r;
         node("confirmTrade").disabled = false;
       }
@@ -573,7 +649,7 @@ const planner = (() => {
   }
   async function confirmPlan() {
     const r = approval;
-    if (!r || sending) return;
+    if (!r || sending || !state?.fresh) return;
     const a = r.plan;
     if (
       !confirm(
@@ -680,7 +756,6 @@ const planner = (() => {
           dragging = near[0];
           pinned = [geom.lo, geom.hi];
           el.setPointerCapture(e.pointerId);
-          if (dragging === "target") node("draftMode").value = "price";
           updateTarget();
           invalidate();
         }
@@ -698,9 +773,14 @@ const planner = (() => {
         };
         if (dragging && !osc) {
           const v = geom.hi - ((py - 5) / (geom.h - 12)) * (geom.hi - geom.lo);
+          if (dragging === "target") node("draftMode").value = "price";
           put(ids[dragging], Math.max(0.000002, v));
           updateTarget();
-          invalidate();
+          invalidate(
+            dragging === "target"
+              ? "Custom price selected · exit policy unchanged. Review again."
+              : undefined,
+          );
         }
         charts();
       };
@@ -748,8 +828,9 @@ const planner = (() => {
     viewport,
     readout,
     controls,
-    offline() {
-      invalidate("Pilot unavailable · preview locked.");
+    offline(message) {
+      marketKey='offline';
+      invalidate(message);
       node("chartTrade").disabled = true;
       node("chartClose").disabled = true;
       node("previewDraft").disabled = true;
