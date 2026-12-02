@@ -7,6 +7,12 @@ const money = (n) =>
     : "—";
 const utc = (t) =>
   new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ");
+const riyadhFormat = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Riyadh",
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+const riyadh = (ts) => riyadhFormat.format(new Date(ts * 1000));
 let state = null,
   side = "LONG",
   busy = false,
@@ -178,6 +184,9 @@ function render(s) {
   state = s;
   const p = s.position,
     o = s.pending;
+  $("livePath").hidden = !p;
+  $("cancelPending").hidden = !o || s.role !== "operator";
+  $("cancelPending").disabled = busy;
   text("status", s.fresh ? "Feed current" : "Feed unavailable");
   $("status").className = "status" + (s.fresh ? " good" : "");
   $("warning").hidden = s.fresh;
@@ -246,17 +255,34 @@ function render(s) {
       cell.textContent = v;
       tr.append(cell);
     }
+    return tr;
   };
-  row(["Closed · UTC", "Side", "Entry", "Exit", "Net P&L", "Reason"], true);
-  for (const r of s.journal)
-    row([
-      utc(r.closed_ts),
+  row(
+    [
+      "Closed · Riyadh",
+      "Side",
+      "Entry",
+      "Exit",
+      "Net P&L",
+      "Reason",
+      "Observations",
+    ],
+    true,
+  );
+  for (const r of s.journal) {
+    const tr = row([
+      riyadh(r.closed_ts),
       r.side,
       money(r.entry_price),
       money(r.exit_price),
       money(r.net_pnl),
       r.exit_reason,
     ]);
+    const b = document.createElement("button");
+    b.textContent = "View path";
+    b.onclick = () => tradePath(r.id);
+    tr.insertCell().append(b);
+  }
   j.append(t);
 }
 async function refresh() {
@@ -342,6 +368,87 @@ $("order").onsubmit = async (e) => {
   sessionStorage.setItem("paper-limit", JSON.stringify(attempt));
   if (await action("/dashboard/limit", { ...terms, request_id: attempt.id }))
     sessionStorage.removeItem("paper-limit");
+};
+let detailVersion = 0;
+async function tradePath(id, after = 0) {
+  const version = ++detailVersion,
+    root = $("tradeDetail");
+  root.textContent = "Loading observed marks…";
+  try {
+    const url = `/dashboard/journal/${id}/path`,
+      res = await fetch(`${url}?after=${after}`);
+    if (!res.ok) throw Error();
+    const r = await res.json();
+    if (version !== detailVersion) return;
+    root.replaceChildren();
+    const title = document.createElement("h3");
+    title.textContent = `Paper position ${id} · observed marks`;
+    root.append(title);
+    const line = (str) => {
+      const n = document.createElement("p");
+      n.textContent = str;
+      root.append(n);
+    };
+    for (const [name, point] of [
+      ["MFE / peak", r.mfe],
+      ["MAE", r.mae],
+    ])
+      line(
+        point
+          ? `${name}: ${money(point.net)} (${point.equity_pct.toFixed(2)}% equity) at ${point.price} · ${riyadh(point.ts)} Riyadh`
+          : `${name}: not observed`,
+      );
+    line(
+      `Surrender: ${money(r.surrender)} · retention: ${r.retention_pct == null ? "undefined" : r.retention_pct.toFixed(1) + "%"} · ${r.gap ? "Known feed gap" : "No recorded gap"}`,
+    );
+    if (!r.points.length)
+      line("No recorded samples. Historical prices are not reconstructed.");
+    else {
+      const pre = document.createElement("pre");
+      pre.textContent =
+        "Monitor time · Riyadh | Price | Net USD | Equity %\n" +
+        r.points
+          .map(
+            (p) =>
+              `${riyadh(p.ts)} | ${p.price} | ${money(p.net)} | ${p.equity_pct.toFixed(3)}`,
+          )
+          .join("\n");
+      root.append(pre);
+    }
+    if (r.diary.length) {
+      const d = document.createElement("details"),
+        s = document.createElement("summary"),
+        pre = document.createElement("pre");
+      s.textContent = "Order diary · latest 100 events";
+      pre.textContent = r.diary
+        .map((e) => `${riyadh(e.ts)} · ${e.kind} · ${e.details}`)
+        .join("\n");
+      d.append(s, pre);
+      root.append(d);
+    }
+    const a = document.createElement("a");
+    a.href = url + ".csv";
+    a.textContent = "Download full path CSV";
+    root.append(a);
+    if (r.next_cursor) {
+      const b = document.createElement("button");
+      b.textContent = "Next 500 marks";
+      b.onclick = () => tradePath(id, r.next_cursor);
+      root.append(b);
+    }
+    root.scrollIntoView({ block: "nearest" });
+  } catch {
+    if (version === detailVersion)
+      root.textContent = "Observed path unavailable.";
+  }
+}
+$("livePath").onclick = () => {
+  if (state?.position) tradePath(state.position.id);
+};
+$("cancelPending").onclick = () => {
+  const oid = state?.pending?.id;
+  if (!busy && oid && confirm(`Cancel pending paper order ${oid}?`))
+    action(`/dashboard/orders/${oid}/cancel`, {});
 };
 $("close").onclick = () => {
   const id = state?.position?.id;

@@ -9,7 +9,9 @@ import json
 import math
 from dataclasses import dataclass
 
+from . import observations
 from .store import Store
+from .trade import check_stop, liquidation
 
 REAL_ORDERS_ENABLED = False  # hard-coded; there is no code path that places a real order
 
@@ -66,6 +68,7 @@ class Engine:
         self.cfg = cfg
         self.s = Store(target, schema)
         self.s.ddl(SCHEMA)
+        self.s.ddl(observations.SCHEMA)
 
     def close(self):
         self.s.close()
@@ -85,7 +88,7 @@ class Engine:
         return self.s.all("select * from events order by id")
 
     def open_position(self):
-        return self.s.one("select p.*, o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='OPEN'")
+        return self.s.one("select p.*, o.equity_at_request, o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.status='OPEN'")
 
     def pending_order(self):
         return self.s.one("select * from orders where status='PENDING'")
@@ -178,8 +181,15 @@ class Engine:
             ):
                 raise ValueError("Limit is no longer resting; review again.")
             risk = qty * (abs(price - stop) + plan["fee"] * (price + stop))
+            cap = eq * self.cfg.max_leverage
+            if plan.get('version') == 2:
+                lev, allocation = plan['leverage'], plan['allocation_pct']
+                if lev not in (1, 2, 3) or not 5 <= allocation <= 100:
+                    raise ValueError('Invalid paper margin terms.')
+                cap = eq * allocation / 100 * lev
+                check_stop(price, stop, side, lev, plan['fee'], plan['maintenance'], plan['stop_buffer'])
             if not (
-                0 < qty * price <= eq * self.cfg.max_leverage + 1e-9
+                0 < qty * price <= cap + 1e-9
                 and 0
                 < risk
                 <= min(plan["max_risk"], eq * self.cfg.max_equity_risk) + 1e-9
@@ -237,7 +247,7 @@ class Engine:
             ),
         )["id"]
         self.s.x("update orders set status='FILLED' where id=?", (o["id"],))
-        self._event(now, "ORDER_FILLED", o["id"], pid, price=fill)
+        self._event(now, "ORDER_FILLED", o["id"], pid, price=fill, qty=o['quantity'], notional=fill*o['quantity'], entry_fee=fill*o['quantity']*(json.loads(o.get('signal') or '{}').get('approved_plan') or {}).get('fee',self.cfg.fee_rate), reason='Paper fill')
 
     def _reject(self, cid, side, lp, stop, qty, eq, now, reason):
         oid = self.s.one(
@@ -253,11 +263,13 @@ class Engine:
         out = {"expired": 0, "filled": 0, "closed": 0, "stop_moved": 0}
         self.s.begin()
         try:
+            if self.get_meta('gap_order'):
+                self.s.x("delete from meta where k='gap_order'")
             o = self.pending_order()
             if o:
                 if now >= o["expires_ts"]:
                     self.s.x("update orders set status='EXPIRED' where id=?", (o["id"],))
-                    self._event(now, "ORDER_EXPIRED", o["id"]); out["expired"] += 1
+                    self._event(now, "ORDER_EXPIRED", o["id"], reason='Pending lifetime elapsed', net=0); out["expired"] += 1
                 elif (price <= o["limit_price"]) if o["side"] == "LONG" else (price >= o["limit_price"]):
                     self._fill(o, now)
                     out["filled"] += 1
@@ -270,16 +282,49 @@ class Engine:
             raise
         return out
 
+    def cancel(self, oid, now):
+        self.s.begin()
+        try:
+            order = self.s.one('select status,expires_ts from orders where id=?', (oid,))
+            if not order or order['status'] not in ('PENDING','CANCELLED','EXPIRED'):
+                raise ValueError('Order is not pending.')
+            status = order['status']
+            if status == 'PENDING':
+                expired = now >= order['expires_ts']
+                status = 'EXPIRED' if expired else 'CANCELLED'
+                self.s.x('update orders set status=? where id=?', (status,oid))
+                self._event(now,'ORDER_'+status,oid,reason='Pending lifetime elapsed' if expired else 'Operator cancelled unfilled limit',net=0)
+            self.s.commit()
+            return dict(order_id=oid,status=status)
+        except Exception:
+            self.s.rollback()
+            raise
+
+    def feed_gap(self, now, reason):
+        self.s.begin()
+        try:
+            p = self.open_position()
+            o = None if p else self.pending_order()
+            oid = p['order_id'] if p else o['id'] if o else None
+            if oid and self.get_meta('gap_order') != str(oid):
+                self._event(now,'FEED_GAP',oid,p['id'] if p else None,reason=reason)
+                self.set_meta('gap_order', oid)
+            self.s.commit()
+        except Exception:
+            self.s.rollback()
+            raise
+
     def emergency_close(self, position_id, price, now):
         """The position ID is the idempotency key: never close a successor position."""
         if not math.isfinite(price) or price <= 0:
             raise ValueError('No valid mark')
         self.s.begin()
         try:
-            p = self.s.one('select p.*,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.id=?', (position_id,))
+            p = self.s.one('select p.*,o.equity_at_request,o.signal as order_signal from positions p join orders o on o.id=p.order_id where p.id=?', (position_id,))
             if not p:
                 raise LookupError('Position not found')
             if p['status'] == 'OPEN':
+                observations.observe(self,p,price,now)
                 self._close(p, price, now, 'EMERGENCY_CLOSE', {'closed': 0})
             self.s.commit()
             return {'position_id': position_id, 'status': 'CLOSED', 'idempotent': p['status'] != 'OPEN'}
@@ -288,11 +333,16 @@ class Engine:
             raise
 
     def _monitor(self, p, price, now, upper, lower, out):
+        observations.observe(self,p,price,now)
         c, long = self.cfg, p["side"] == "LONG"
         stop = p["current_stop"]
+        plan = self.position_plan(p)
+        if plan and plan.get('version') == 2:
+            liq = liquidation(p['entry_price'], p['side'], plan['leverage'], plan['fee'], plan['maintenance'])
+            if (price <= liq if long else price >= liq):
+                return self._close(p, price, now, 'PAPER_LIQUIDATION', out)
         if (price <= stop) if long else (price >= stop):
             return self._close(p, price, now, "STOP", out)
-        plan = self.position_plan(p)
         if plan and plan['exit_mode']=='FIXED':
             target = plan['target']
             if (long and price >= target) or (not long and price <= target):
@@ -300,6 +350,14 @@ class Engine:
             return  # fixed bracket: initial SL, no trailing
         best = max(p["best_price"], price) if long else min(p["best_price"], price)
         stage = p["trail_stage"]
+        if plan and plan.get('version') == 2:
+            trigger = p['entry_price'] * (1 + (1 if long else -1) * plan['activation_pct'])
+            if (best < trigger if long else best > trigger):
+                if best != p['best_price']:
+                    self.s.x('update positions set best_price=? where id=?', (best, p['id']))
+                return
+            if (p['best_price'] < trigger if long else p['best_price'] > trigger):
+                self._event(now, 'TRAIL_ACTIVATED', p['order_id'], p['id'], reason='1% favorable move', price=price, net=self.net_at(p,price))
         opp = upper if long else lower
         if opp is not None:
             touched = price >= opp if long else price <= opp
@@ -309,15 +367,19 @@ class Engine:
             elif touched and stage == "NONE":
                 stage = "TOUCHED"
             if stage != p["trail_stage"]:
-                self._event(now, "TRAIL_STAGE", p["order_id"], p["id"], frm=p["trail_stage"], to=stage, price=price, band=opp)
+                self._event(now, "TRAIL_STAGE", p["order_id"], p["id"], frm=p["trail_stage"], to=stage, price=price, band=opp, net=self.net_at(p,price), reason='Beyond opposite completed band' if crossed else 'At opposite completed band')
         trails = plan['trails'] if plan else (c.trail_pct, c.touch_trail_pct, c.cross_trail_pct)
         d = trails[('NONE','TOUCHED','CROSSED').index(stage)]
         trail = best * (1 - d) if long else best * (1 + d)
         new = max(stop, trail) if long else min(stop, trail)       # tighten only; never loosen
         if new != stop:
             out["stop_moved"] += 1
-            self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new, stage=stage)
+            self._event(now, "STOP_TIGHTENED", p["order_id"], p["id"], frm=stop, to=new, stage=stage, stop_net=self.net_at(p,new), reason='Tighten from favorable extreme')
         self.s.x("update positions set best_price=?,current_stop=?,trail_stage=? where id=?", (best, new, stage, p["id"]))
+
+    def net_at(self, p, price):
+        fee = (self.position_plan(p) or {}).get('fee', self.cfg.fee_rate)
+        return p['quantity'] * ((1 if p['side']=='LONG' else -1)*(price-p['entry_price']) - fee*(price+p['entry_price']))
 
     @staticmethod
     def position_plan(p):
@@ -328,10 +390,18 @@ class Engine:
         gross = sign * (price - p["entry_price"]) * p["quantity"]
         plan = self.position_plan(p)
         fees = (p["entry_price"] + price) * p["quantity"] * (plan['fee'] if plan else self.cfg.fee_rate)
+        net = gross - fees
+        if plan and plan.get('version') == 2:
+            # Paper isolated collateral is the maximum debit, including gap fills.
+            net = max(self.net_at(p,price), -p['entry_price'] * p['quantity'] / plan['leverage'])
         reason = "TRAILING_STOP" if reason == "STOP" and p["current_stop"] != p["initial_stop"] else reason
         self.s.x("update positions set status='CLOSED',closed_ts=?,exit_price=?,exit_reason=?,"
-                 "gross_pnl=?,fees=?,net_pnl=? where id=?", (now, price, reason, gross, fees, gross - fees, p["id"]))
-        self._event(now, "POSITION_CLOSED", p["order_id"], p["id"], reason=reason, net=gross - fees)
+                 "gross_pnl=?,fees=?,net_pnl=? where id=?", (now, price, reason, gross, fees, net, p["id"]))
+        self._event(now, "POSITION_CLOSED", p["order_id"], p["id"], reason=reason, price=price, gross=gross, fees=fees, net=net, isolated_credit=max(0,net-(gross-fees)))
+        if self.cfg.cooldown_seconds:
+            self._event(now, 'COOLDOWN_STARTED', p['order_id'], p['id'], reason=reason, until=now+self.cfg.cooldown_seconds, net=net)
+        outcome = observations.stats(self.s,dict(p,net_pnl=net))
+        self.s.x('insert into observed_outcomes(position_id,summary) values(?,?)',(p['id'], json.dumps(outcome)))
         out["closed"] += 1
 
     def journal(self):

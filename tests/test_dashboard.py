@@ -268,9 +268,240 @@ class Console(unittest.TestCase):
         self.assertEqual(self.confirm_plan(ticket).status_code, 409)
         self.assertEqual(self.e.events(), [])
 
+    def test_v12_sizing_both_sides_all_leverages_and_risk_limits(self):
+        self.login(self.operator)
+        for side, sign in [("LONG", 1), ("SHORT", -1)]:
+            for lev in (1, 2, 3):
+                for allocation in (5, 100):
+                    for stop_dist in (0.5, 8):
+                        r = self.review(
+                            side=side,
+                            order_type="MARKET",
+                            stop=100 - sign * stop_dist,
+                            target=100 + sign * 5,
+                            leverage=lev,
+                            allocation_pct=allocation,
+                        ).json()
+                        a = r["plan"]
+                        self.assertTrue(r["ticket"])
+                        adverse = a["high"] if sign == 1 else a["low"]
+                        unit = abs(adverse - a["stop"]) + a["fee"] * (
+                            adverse + a["stop"]
+                        )
+                        expected = min(
+                            a["equity"] * allocation / 100 * lev / a["high"],
+                            a["equity"] * 0.04 / unit,
+                        )
+                        self.assertAlmostEqual(a["quantity"], expected, delta=0.000001)
+                        self.assertLessEqual(
+                            a["quantity"] * a["high"] / lev, 1000 * allocation / 100
+                        )
+                        self.assertLessEqual(a["max_risk"], 40)
+                r = self.review(
+                    side=side,
+                    order_type="MARKET",
+                    stop=100 - sign * 0.5,
+                    target=100 + sign * 5,
+                    leverage=lev,
+                    allocation_pct=75,
+                ).json()
+                self.confirm_plan(r["ticket"]).raise_for_status()
+                p = self.e.open_position()
+                self.assertEqual(self.e.position_plan(p), r["plan"])
+                self.e.emergency_close(p["id"], 100, self.t)
+                self.t += 1801
+                self.p.state["last_tick_at"] = self.t
+
+    def test_v12_private_observations_and_cancel(self):
+        for url in ("/dashboard/journal/1/path", "/dashboard/journal/1/path.csv"):
+            self.assertEqual(self.client.get(url).status_code, 401)
+        url = "/dashboard/orders/1/cancel"
+        self.assertEqual(self.client.post(url, headers=self.h).status_code, 401)
+        self.login(self.viewer)
+        self.assertEqual(self.client.post(url, headers=self.h).status_code, 403)
+        self.login(self.operator)
+        self.assertEqual(
+            self.client.post(
+                url, headers={**self.h, "origin": "https://other.test"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(url, headers={"origin": self.h["origin"]}).status_code, 403
+        )
+        self.assertFalse(self.e.events())
+
+    def test_v12_unsafe_and_tampered_terms(self):
+        self.login(self.operator)
+        for bad in [
+            dict(leverage=0),
+            dict(leverage=True),
+            dict(leverage=4),
+            dict(allocation_pct=4),
+            dict(allocation_pct=101),
+            dict(quantity=123),
+        ]:
+            self.assertEqual(self.review(**bad).status_code, 422)
+        for side, stop, target in [("LONG", 67, 108), ("SHORT", 133, 92)]:
+            r = self.review(side=side, entry=100, stop=stop, target=target, leverage=3)
+            self.assertEqual(r.status_code, 422)
+            self.assertIn("liquidation", r.json()["detail"])
+        self.assertFalse(self.e.events())
+
+    def test_v12_activation_band_steps_restart_path_and_csv(self):
+        self.login(self.operator)
+        for side, s in [("LONG", 1), ("SHORT", -1)]:
+            r = self.review(
+                side=side,
+                order_type="MARKET",
+                exit_mode="BB_TRAIL",
+                mode="ratio",
+                stop=100 - s * 4,
+                leverage=3,
+            ).json()
+            self.confirm_plan(r["ticket"]).raise_for_status()
+            p = self.e.open_position()
+            oid = p["order_id"]
+            pid = p["id"]
+            path = f"/dashboard/journal/{pid}/path"
+            q = p["quantity"]
+            eq = r["plan"]["equity"]
+            fee = r["plan"]["fee"]
+            self.assertEqual(p["current_stop"], 100 - s * 4)
+            band = 100 + s * 2
+            for i, (move, trail) in enumerate(
+                [(0.99, None), (1, 0.015), (2, 0.0075), (3, 0.0035)]
+            ):
+                px = 100 + s * move
+                self.e.tick(px, self.t + i + 1, band, band)
+                p = self.e.open_position()
+                self.assertAlmostEqual(
+                    p["current_stop"],
+                    100 - s * 4 if trail is None else px * (1 - s * trail),
+                )
+                if i == 1:
+                    self.e.close()
+                    self.p.start_engine()
+                    self.e = self.p.engine
+                    self.e.feed_gap(self.t + i + 1, "Repeated gap")
+                    self.assertEqual(
+                        len(
+                            [
+                                v
+                                for v in self.e.events("FEED_GAP")
+                                if v["order_id"] == oid
+                            ]
+                        ),
+                        1,
+                    )
+            self.assertEqual(
+                len(
+                    [
+                        v
+                        for v in self.e.events("TRAIL_ACTIVATED")
+                        if v["order_id"] == oid
+                    ]
+                ),
+                1,
+            )
+            self.assertEqual(self.e.tick(100 + s * 2, self.t + 6)["closed"], 1)
+            self.assertIsNotNone(
+                self.e.s.one(
+                    "select summary from observed_outcomes where position_id=?", (pid,)
+                )
+            )
+            detail = self.client.get(path).json()
+            self.assertTrue(detail["gap"])
+            self.assertEqual(detail["mfe"]["price"], 100 + s * 3)
+            self.assertEqual(detail["mae"]["price"], 100)
+            self.assertEqual(detail["mfe"]["ts"], self.t + 4)
+            peak = q * (3 - fee * (200 + s * 3))
+            self.assertAlmostEqual(detail["mfe"]["net"], peak)
+            self.assertAlmostEqual(detail["mfe"]["equity_pct"], peak / eq * 100)
+            net = self.e.journal()[-1]["net_pnl"]
+            self.assertAlmostEqual(detail["surrender"], peak - net)
+            self.assertAlmostEqual(detail["retention_pct"], 100 * net / peak)
+            self.assertIn("+03:00", self.client.get(path + ".csv").text)
+            self.assertEqual(len(detail["points"]), 6)
+            self.assertEqual(self.e.cooldown_until(), self.t + 6 + 1800)
+            self.t += 2000
+            self.p.state["last_tick_at"] = self.t
+
+    def test_v12_gap_isolated_settlement_and_missing_history(self):
+        self.login(self.operator)
+        r = self.review(
+            order_type="MARKET", stop=99, leverage=3, allocation_pct=10
+        ).json()
+        self.confirm_plan(r["ticket"]).raise_for_status()
+        p = self.e.open_position()
+        self.e.tick(1, self.t + 1)
+        closed = self.e.journal()[0]
+        self.assertEqual(closed["exit_reason"], "PAPER_LIQUIDATION")
+        self.assertAlmostEqual(closed["net_pnl"], -p["quantity"] * 100 / 3)
+        detail = self.client.get(f"/dashboard/journal/{p['id']}/path").json()
+        self.assertIsNone(detail["retention_pct"])
+        self.assertIsNone(detail["surrender"])
+        self.assertLess(detail["mfe"]["net"], 0)
+        # A pre-observation closed row in this disposable fixture, not a fake historical mark.
+        old = self.e.s.one(
+            "insert into positions(order_id,side,entry_price,quantity,initial_stop,current_stop,best_price,status,opened_ts,closed_ts,net_pnl) values(999,'LONG',1,1,0.9,0.9,1,'CLOSED',1,2,0) returning id"
+        )["id"]
+        self.e.close()
+        self.p.start_engine()
+        self.e = self.p.engine
+        path = f"/dashboard/journal/{old}/path"
+        empty = self.client.get(path).json()
+        self.assertIsNone(empty["mae"])
+        self.assertIsNone(empty["peak_profit"])
+        self.assertFalse(empty["points"])
+        self.assertEqual(len(self.client.get(path + ".csv").text.splitlines()), 1)
+
+    def test_v12_version_one_recovery_and_cancel_dedup(self):
+        self.login(self.operator)
+        a = self.review(order_type="LIMIT", entry=100, exit_mode="BB_TRAIL").json()[
+            "plan"
+        ]
+        a["version"] = 1
+        for key in (
+            "allocation",
+            "leverage",
+            "allocation_pct",
+            "margin",
+            "maintenance",
+            "stop_buffer",
+            "liquidation",
+            "activation_pct",
+        ):
+            a.pop(key)
+        self.e.approve("desk:old-plan", lambda: (a, 100, self.t))
+        self.e.close()
+        self.p.start_engine()
+        self.e = self.p.engine
+        self.e.tick(100, self.t + 1)
+        p = self.e.open_position()
+        self.assertEqual(self.e.position_plan(p), a)
+        self.assertAlmostEqual(p["current_stop"], 98.5)
+        self.e.emergency_close(p["id"], 100, self.t + 2)
+        self.t += 2000
+        self.p.state["last_tick_at"] = self.t
+        r = self.review(leverage=3).json()
+        oid = self.confirm_plan(r["ticket"]).json()["order_id"]
+        url = f"/dashboard/orders/{oid}/cancel"
+        self.login(self.viewer)
+        self.assertEqual(self.client.post(url, headers=self.h).status_code, 403)
+        self.login(self.operator)
+        for _ in range(2):
+            self.assertEqual(
+                self.client.post(url, headers=self.h).json()["status"], "CANCELLED"
+            )
+        self.assertEqual(len(self.e.events("ORDER_CANCELLED")), 1)
+        self.assertFalse(self.e.tick(99, self.t + 1)["filled"])
+
     def test_competing_approvals_and_idempotent_concurrent_receipts(self):
         self.login(self.operator)
-        plan = self.review(order_type="MARKET").json()["plan"]
+        plan = self.review(order_type="MARKET", leverage=3, allocation_pct=80).json()[
+            "plan"
+        ]
         other = Engine(self.target, self.p.cfg, self.schema)
         callback = lambda: (plan, 100, self.t)
         try:
@@ -296,7 +527,9 @@ class Console(unittest.TestCase):
 
     def test_new_plan_races_strategy_for_single_slot(self):
         self.login(self.operator)
-        plan = self.review(order_type="MARKET").json()["plan"]
+        plan = self.review(order_type="MARKET", leverage=3, allocation_pct=80).json()[
+            "plan"
+        ]
         other = Engine(self.target, self.p.cfg, self.schema)
         try:
             with ThreadPoolExecutor(2) as pool:

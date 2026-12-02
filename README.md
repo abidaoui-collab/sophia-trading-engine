@@ -1,4 +1,8 @@
-# Sophia Cloud v0.5 — private read-only journal API
+# Sophia paper trading engine
+
+Current release: [V12 workstation, paper risk model, observation coverage and master backlog](V12.md). Earlier sections below describe their respective releases.
+
+## Sophia Cloud v0.5 — private read-only journal API (historical)
 
 Replace `app/main.py` in the existing GitHub repository with this file. Retain the existing Dockerfile and requirements.txt (`psycopg` must be installed). Commit to `main`; Railway redeploys.
 

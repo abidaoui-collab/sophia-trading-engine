@@ -40,6 +40,112 @@ const planner = (() => {
     validatedAt = 0;
     node("planMetrics").replaceChildren();
     text("previewStatus", msg);
+    rail();
+  }
+  function rail() {
+    if (!state) return;
+    const p = state.position,
+      o = state.pending,
+      a = state.active_plan || approval?.plan;
+    const e = p?.entry_price ?? o?.limit_price ?? a?.entry ?? val("draftEntry"),
+      sl = p?.current_stop ?? o?.initial_stop ?? a?.stop ?? val("draftStop");
+    const dir =
+      (p?.side ?? o?.side ?? a?.side ?? node("draftSide").value) === "LONG"
+        ? 1
+        : -1;
+    const trailing =
+      (a?.exit_mode ?? (p || o ? "BB_TRAIL" : node("exitMode").value)) ===
+      "BB_TRAIL";
+    const target =
+      (p || o) && trailing
+        ? dir === 1
+          ? state.series.at(-1)?.upper
+          : state.series.at(-1)?.lower
+        : (a?.target ?? val("draftTarget"));
+    const eq =
+        p?.equity_at_request ??
+        o?.equity_at_request ??
+        a?.equity ??
+        state.equity,
+      fee = a?.fee ?? state.fee_rate;
+    const lev = a?.leverage ?? (p || o ? 1 : val("leverage"));
+    const market = node("orderType").value === "MARKET",
+      high = e * (market ? 1.001 : 1),
+      adverse = e * (market ? 1 + dir * 0.001 : 1);
+    const estimate =
+      Math.floor(
+        1e6 *
+          Math.min(
+            (((eq * val("allocation")) / 100) * lev) / high,
+            (eq * 0.04) / (Math.abs(adverse - sl) + fee * (adverse + sl)),
+          ),
+      ) / 1e6;
+    const q =
+      p?.quantity ??
+      o?.quantity ??
+      a?.quantity ??
+      (state.fresh && (e - sl) * dir > 0 && estimate > 0 ? estimate : NaN);
+    const net = (px) => q * (dir * (px - e) - fee * (px + e));
+    const financial = (v) =>
+      Number.isFinite(v)
+        ? `${money(v)} · ${fmt((v * 100) / eq)}%`
+        : "Review for size";
+    const initialRisk = -net(p?.initial_stop ?? sl);
+    const rows = [
+      [
+        p
+          ? "Fill"
+          : o
+            ? "Resting limit"
+            : a
+              ? "Reviewed entry"
+              : "Draft est. entry",
+        fmt(e),
+      ],
+      [
+        "Size · net R:R",
+        Number.isFinite(q)
+          ? `${q} ETH · ${fmt(net(target) / initialRisk)}R`
+          : "Review for size",
+      ],
+      ["Working SL", fmt(sl)],
+      ["Net at stop", financial(net(sl))],
+      [
+        (p || o) && trailing
+          ? "BB reference"
+          : trailing
+            ? "Plan reference"
+            : "Target",
+        fmt(target),
+      ],
+      ["Net at target", financial(net(target))],
+    ];
+    if (p && state.liquidation != null)
+      rows.push(["Est. liquidation", fmt(state.liquidation)]);
+    if (p)
+      rows.push(
+        [
+          "Live net",
+          state.net_live == null ? "Stale mark" : financial(state.net_live),
+        ],
+        ["Margin / notional", `${money((q * e) / lev)} / ${money(q * e)}`],
+      );
+    const el = node("priceRail");
+    el.replaceChildren();
+    for (const [k, v] of rows) {
+      const d = document.createElement("div"),
+        s = document.createElement("small"),
+        b = document.createElement("b");
+      s.textContent = k;
+      b.textContent = v;
+      d.append(s, b);
+      el.append(d);
+    }
+    text(
+      "marginBadge",
+      (p || o) && a?.version !== 2 ? "1× legacy" : `${lev}× isolated`,
+    );
+    text("allocationLabel", `${val("allocation")}%`);
   }
   function updateTarget() {
     const m = mode(),
@@ -107,10 +213,22 @@ const planner = (() => {
     node("chartClose").disabled = !s.fresh || busy;
     const p = s.position,
       a = s.active_plan;
+    const stage =
+      a?.version === 2 &&
+      a.exit_mode === "BB_TRAIL" &&
+      p?.trail_stage === "NONE"
+        ? (
+            p.side === "LONG"
+              ? p.best_price >= p.entry_price * (1 + a.activation_pct)
+              : p.best_price <= p.entry_price * (1 - a.activation_pct)
+          )
+          ? "1.5% active"
+          : "awaiting 1% move"
+        : p?.trail_stage;
     text(
       "chartPosition",
       p
-        ? `${p.side} · fill ${fmt(p.entry_price)} · stop ${fmt(p.current_stop)} · ${a?.exit_mode === "FIXED" ? "fixed TP " + fmt(a.target) : "BB trail " + p.trail_stage} · net at stop ${money(s.stop_net)} · protected profit ${money(Math.max(0, s.stop_net))} before gaps`
+        ? `${p.side} · fill ${fmt(p.entry_price)} · stop ${fmt(p.current_stop)} · ${a?.exit_mode === "FIXED" ? "fixed TP " + fmt(a.target) : "BB trail " + stage} · net at stop ${money(s.stop_net)} · protected profit ${money(Math.max(0, s.stop_net))} before gaps`
         : s.pending
           ? `Pending ${s.pending.side} limit at ${fmt(s.pending.limit_price)} · expires ${utc(s.pending.expires_ts)} UTC`
           : "Flat · no active paper trade",
@@ -123,6 +241,7 @@ const planner = (() => {
       "avgRule",
       `RSI-SMA14: ${fmt(avg)}. Its reversal is scored; a separate threshold and lookback are unspecified and not scored.`,
     );
+    rail();
     const events = s.diary || [];
     node("diary").replaceChildren();
     if (!events.length) text("diary", "No active order or position events.");
@@ -132,8 +251,13 @@ const planner = (() => {
         d = JSON.parse(event.details);
       } catch {}
       const row = document.createElement("p");
-      const value = d.price ?? d.to ?? d.risk;
-      row.textContent = `${utc(event.ts)} UTC · ${event.kind.replaceAll("_", " ").toLowerCase()}${value == null ? "" : " · " + (typeof value === "number" ? fmt(value) : value)}`;
+      const details = Object.entries(d)
+        .map(
+          ([k, v]) =>
+            `${k}: ${k === "until" ? riyadh(v) : typeof v === "number" ? fmt(v) : v}`,
+        )
+        .join(" · ");
+      row.textContent = `${riyadh(event.ts)} · #${event.order_id} · ${event.kind.replaceAll("_", " ").toLowerCase()} · ${details}`;
       node("diary").append(row);
     }
   }
@@ -355,6 +479,8 @@ const planner = (() => {
       order_type: node("orderType").value,
       exit_mode: node("exitMode").value,
       expiry_minutes: val("planExpiry"),
+      allocation_pct: val("allocation"),
+      leverage: val("leverage"),
       desired_rr: val("draftRR"),
       target: mode() === "price" ? val("draftTarget") : null,
     };
@@ -387,6 +513,7 @@ const planner = (() => {
         if (mode() !== "price") put("draftTarget", r.target);
         charts();
       }
+      rail();
       if (!r.ticket) {
         const long = body.side === "LONG";
         text("previewStatus", `Cannot confirm · ${r.blockers.join(" · ")}`);
@@ -410,6 +537,11 @@ const planner = (() => {
         );
       }
       fields("planMetrics", [
+        [
+          "Allocation / posted margin",
+          `${money(r.plan.allocation)} / ${money(r.plan.margin)} · ${r.plan.leverage}×`,
+        ],
+        ["Est. liquidation · adverse fill", money(r.plan.liquidation)],
         [
           "Order",
           `${r.plan.side} ${r.plan.order_type} · ${r.plan.order_type === "LIMIT" ? r.plan.expiry_minutes + " min" : "fresh mark"}`,
@@ -445,7 +577,7 @@ const planner = (() => {
     const a = r.plan;
     if (
       !confirm(
-        `Confirm PAPER ${a.side} ${a.order_type}: ${a.quantity} ETH. Entry ${fmt(a.low)}–${fmt(a.high)}, initial SL ${fmt(a.stop)}, ${a.exit_mode === "FIXED" ? "fixed target " + fmt(a.target) : "BB trailing (no target exit)"}. Max planned loss ${money(a.max_risk)}. ${a.order_type === "LIMIT" ? "Expires in " + a.expiry_minutes + " minutes." : ""}`,
+        `Confirm PAPER ${a.side} ${a.order_type}: ${a.quantity} ETH at ${a.leverage}× isolated, ${a.allocation_pct}% allocation (estimated margin ${money(a.margin)}). Entry ${fmt(a.low)}–${fmt(a.high)}, initial SL ${fmt(a.stop)}, ${a.exit_mode === "FIXED" ? "fixed target " + fmt(a.target) : "BB trailing (no target exit)"}. Max planned loss ${money(a.max_risk)}. ${a.order_type === "LIMIT" ? "Expires in " + a.expiry_minutes + " minutes." : ""}`,
       )
     )
       return;
@@ -582,8 +714,8 @@ const planner = (() => {
       };
     }
     node("draftForm").oninput = () => {
-      invalidate();
       updateTarget();
+      invalidate();
       charts();
     };
     node("draftSide").onchange = reset;

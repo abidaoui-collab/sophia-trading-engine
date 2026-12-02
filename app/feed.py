@@ -48,6 +48,8 @@ class FeedCore:
                 self._seen.discard(self._seen_q[0])
             self._seen_q.append(tid); self._seen.add(tid)
             self.stats["messages"] += 1
+            if self.last_msg_at is not None and self.clock()-self.last_msg_at > self.stale_after:
+                self.stats['silences'] = self.stats.get('silences',0)+1
             self.last_msg_at = self.clock()
             self.last_price = price
             self._add_point(price)
@@ -69,6 +71,7 @@ class FeedCore:
             p.append(price)              # direction change: previous point was a turning point
         self._dir = d
         if len(p) > MAX_PATH:            # bound memory: keep first, hi/lo in order of occurrence, last
+            self.stats['compressed'] = self.stats.get('compressed',0)+1
             hi, lo = max(p), min(p)
             ih, il = p.index(hi), p.index(lo)
             mid = [hi, lo] if ih < il else [lo, hi]

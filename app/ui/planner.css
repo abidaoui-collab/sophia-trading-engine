@@ -6,6 +6,60 @@ h1 em {
   letter-spacing: 0.04em;
   vertical-align: middle;
 }
+.panel.journal {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.price-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 144px;
+  gap: 6px;
+  align-items: start;
+}
+.plot-wrap {
+  min-width: 0;
+}
+#priceRail {
+  font:
+    11px/1.35 ui-monospace,
+    monospace;
+  background: #111a20;
+  padding: 8px;
+  border-left: 2px solid #395b59;
+}
+#priceRail b,
+#priceRail small {
+  display: block;
+}
+#priceRail small {
+  color: #9fafba;
+  margin-top: 5px;
+}
+#priceRail b {
+  color: #c3e3d9;
+  overflow-wrap: anywhere;
+}
+#tradeDetail {
+  margin-top: 12px;
+}
+#tradeDetail pre {
+  max-height: 210px;
+  overflow: auto;
+  font-size: 11px;
+}
+#tradeDetail a {
+  color: var(--green);
+}
+@media (max-width: 640px) {
+  .price-workspace {
+    grid-template-columns: 1fr;
+  }
+  #priceRail {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+  }
+}
 .planner {
   border-top: 2px solid #79cbaa;
 }
