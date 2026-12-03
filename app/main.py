@@ -30,6 +30,8 @@ async def lifespan(app: FastAPI):
         feed = FeedCore(stale_after=float(os.getenv('SOPHIA_FEED_STALE_SECONDS', '15'))) if os.getenv('SOPHIA_FEED_MODE', 'ws') == 'ws' else None
         PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'), feed=feed)
         threading.Thread(target=PILOT.run, daemon=True, name='paper-pilot').start()
+        from .um_diagnostic import worker
+        threading.Thread(target=worker, daemon=True, name='public-data-check').start()
         if os.getenv('SOPHIA_ACCEPTANCE', '') == 'run':
             def _accept():
                 global ACCEPTANCE
@@ -110,6 +112,15 @@ def health():
             'acceptance': ({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a in ('passed', 'total', 'schema')}) for k, v in ACCEPTANCE.items()} if ACCEPTANCE else None),
             'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'ticks', 'recovered', 'feed_mode', 'feed')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
+
+@app.get('/api/diagnostics/usdm')
+def um_diagnostic(authorization: str | None = Header(default=None)):
+    private_access(authorization)
+    if PILOT is None:
+        raise HTTPException(404)
+    from fastapi.responses import JSONResponse
+    from .um_diagnostic import RESULT
+    return JSONResponse(RESULT, headers={'Cache-Control':'no-store'})
 
 @app.get('/api/engine/status')
 def status():
