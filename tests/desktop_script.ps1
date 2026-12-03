@@ -1,24 +1,24 @@
 # Offline orchestration tests. No native Docker or production connection here.
 $ErrorActionPreference = 'Stop'
 $env:DOCKER_HOST = ''
-$script:commands = @()
-$script:pipe = 'npipe:////./pipe/dockerDesktopLinuxEngine'
+$global:desktopTestcommands = @()
+$global:desktopTestpipe = 'npipe:////./pipe/dockerDesktopLinuxEngine'
 function docker {
-    $command = $args -join ' '; $script:commands += $command
+    $command = $args -join ' '; $global:desktopTestcommands += $command
     $global:LASTEXITCODE = 0
-    if ($args[0] -eq 'context') { return $script:pipe }
+    if ($args[0] -eq 'context') { return $global:desktopTestpipe }
     if ($args[0] -eq 'info') { return 'linux' }
-    if ($command -match 'run --rm' -and $script:fail) { $global:LASTEXITCODE = 1 }
+    if ($command -match 'run --rm' -and $global:desktopTestfail) { $global:LASTEXITCODE = 1 }
 }
 $preflight = Join-Path $PSScriptRoot '../windows/Preflight.ps1'
 & $preflight
-if (($commands -match ' up -d') -or !($commands -match 'run --rm --no-deps -T preflight')) { throw 'Preflight isolation failed' }
+if (($global:desktopTestcommands -match ' up -d') -or !($global:desktopTestcommands -match 'run --rm --no-deps -T preflight')) { throw 'Preflight isolation failed' }
 & $preflight -StartPaperDesk
-if (!($commands -match ' up -d')) { throw 'Explicit start was ignored' }
-$script:commands = @(); $script:fail = $true
+if (!($global:desktopTestcommands -match ' up -d')) { throw 'Explicit start was ignored' }
+$global:desktopTestcommands = @(); $global:desktopTestfail = $true
 try { & $preflight -StartPaperDesk; throw 'missing failure' } catch { if ($_.Exception.Message -notmatch '^Preflight failed') { throw } }
-if ($commands -match ' up -d') { throw 'Started after failed preflight' }
-$script:commands = @(); $script:pipe = 'ssh://elsewhere'
+if ($global:desktopTestcommands -match ' up -d') { throw 'Started after failed preflight' }
+$global:desktopTestcommands = @(); $global:desktopTestpipe = 'ssh://elsewhere'
 try { & $preflight -StartPaperDesk; throw 'missing failure' } catch { if ($_.Exception.Message -notmatch 'local Windows Docker') { throw } }
-if ($commands -match ' build desk') { throw 'Built on remote context' }
+if ($global:desktopTestcommands -match ' build desk') { throw 'Built on remote context' }
 Write-Host 'PASS: PowerShell local context, probe only, explicit start, failure gate'
