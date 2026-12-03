@@ -1,0 +1,40 @@
+name: sophia-local-v122
+x-desktop: &desktop
+  image: sophia-local-paper:v12.2
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    SOPHIA_REAL_ORDERS_ENABLED: 'false'
+    HTTP_PROXY: ''
+    HTTPS_PROXY: ''
+    ALL_PROXY: ''
+    NO_PROXY: '*'
+    http_proxy: ''
+    https_proxy: ''
+    all_proxy: ''
+    no_proxy: '*'
+services:
+  desk:
+    <<: *desktop
+    build:
+      context: ..
+      dockerfile: windows/Dockerfile
+    ports: ['127.0.0.1:8080:8000']
+    volumes: ['ledger:/data']
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=8).close()"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+  preflight:
+    <<: *desktop
+    profiles: [tools]
+    command: [python, -m, windows.market]
+    restart: 'no'
+volumes:
+  ledger:

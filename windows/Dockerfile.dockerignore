@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!app/
+!app/*.py
+!app/ui/
+!app/ui/*
+!windows/
+!windows/Dockerfile
+!windows/desk.py
+!windows/market.py
