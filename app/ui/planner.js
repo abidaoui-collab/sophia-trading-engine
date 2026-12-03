@@ -10,6 +10,7 @@ const planner = (() => {
     revision = 0,
     expiryTimer,
     validatedAt = 0,
+    levelKey = "",
     marketKey = "",
     levels = [];
   let approval = null,
@@ -252,9 +253,30 @@ const planner = (() => {
     charts();
   }
   function controls(s) {
+    if (
+      levelKey !==
+      (s.instrument === "BINANCE:ETHUSDT.P"
+        ? "sophia:v122:um-levels"
+        : "sophia:v11:eth-levels")
+    ) {
+      levelKey =
+        s.instrument === "BINANCE:ETHUSDT.P"
+          ? "sophia:v122:um-levels"
+          : "sophia:v11:eth-levels";
+      levels = [];
+      initialized = false;
+      pinned = null;
+      try {
+        const a = JSON.parse(localStorage.getItem(levelKey));
+        if (Array.isArray(a))
+          levels = a.filter((v) => Number.isFinite(v) && v > 0).slice(0, 16);
+      } catch {}
+      listLevels();
+    }
     if (!initialized && s.mark) reset();
     const key = [
       s.equity,
+      s.instrument,
       s.series.at(-1)?.open_ts,
       s.position?.id,
       s.pending?.id,
@@ -356,7 +378,9 @@ const planner = (() => {
     ].filter(([, v]) => Number.isFinite(v));
   }
   function markers(data) {
-    const rows = state?.journal || [],
+    const rows = (state?.journal || []).filter(
+        (r) => r.instrument === state.instrument,
+      ),
       p = state?.position,
       first = data[0]?.open_ts,
       last = data.at(-1)?.open_ts;
@@ -378,7 +402,7 @@ const planner = (() => {
     const values = [
       ...draftLines().map(([, v]) => v),
       ...activeLines().map(([, v]) => v),
-      ...markers(windowBars(state?.series || [])).map(([, t, v]) => v),
+      ...markers(windowBars(displayBars())).map(([, t, v]) => v),
     ];
     const lo = Math.min(bounds[0], ...values),
       hi = Math.max(bounds[1], ...values),
@@ -412,7 +436,15 @@ const planner = (() => {
       const visible = (state?.swings || []).filter(
         (s) => node("show" + s.frame).checked,
       );
+      // Keep the most recent carry-in level for each side/timeframe, plus all
+      // confirmations in this viewport. Do not paint 500 bars of old levels at x=0.
+      const prior = new Map(),
+        inView = [];
       for (const s of visible) {
+        if (s.confirmed <= data[0]?.open_ts) prior.set(s.frame + s.kind, s);
+        else inView.push(s);
+      }
+      for (const s of [...prior.values(), ...inView]) {
         const idx = data.findIndex((d) => d.open_ts + 14400 >= s.confirmed);
         if (idx >= 0)
           line(
@@ -473,7 +505,7 @@ const planner = (() => {
     text(
       "rsiTime",
       reading
-        ? `${b ? "Crosshair" : "Window close"} · ${utc(reading.open_ts)} UTC`
+        ? `${reading.forming ? "Forming" : b ? "Crosshair" : "Confirmed"} · opens ${utc(reading.open_ts)} UTC`
         : "Awaiting candles",
     );
     text(
@@ -518,7 +550,7 @@ const planner = (() => {
   }
   function saveLevels() {
     try {
-      localStorage.setItem("sophia:v11:eth-levels", JSON.stringify(levels));
+      localStorage.setItem(levelKey, JSON.stringify(levels));
     } catch {}
     listLevels();
     charts();
@@ -618,7 +650,7 @@ const planner = (() => {
       } else {
         text(
           "previewStatus",
-          `Ready to confirm ${r.plan.side} ${r.plan.order_type} · server mark ${r.mark} USDT · valid for 30 seconds. Nothing placed yet.`,
+          `Ready to confirm ${r.plan.side} ${r.plan.order_type} · server ${state.instrument === "BINANCE:ETHUSDT.P" ? "last trade" : "mark"} ${r.mark} USDT · valid for 30 seconds. Nothing placed yet.`,
         );
       }
       fields("planMetrics", [
@@ -629,7 +661,7 @@ const planner = (() => {
         ["Est. liquidation · adverse fill", money(r.plan.liquidation)],
         [
           "Order",
-          `${r.plan.side} ${r.plan.order_type} · ${r.plan.order_type === "LIMIT" ? r.plan.expiry_minutes + " min" : "fresh mark"}`,
+          `${r.plan.side} ${r.plan.order_type} · ${r.plan.order_type === "LIMIT" ? r.plan.expiry_minutes + " min" : "fresh last trade"}`,
         ],
         [
           r.ticket ? "Approved fill window" : "Estimated fill window",
@@ -812,11 +844,6 @@ const planner = (() => {
     node("draftForm").onsubmit = validate;
     node("resetDraft").onclick = reset;
     for (const id of ["show4H", "show1D"]) node(id).onchange = charts;
-    try {
-      const a = JSON.parse(localStorage.getItem("sophia:v11:eth-levels"));
-      if (Array.isArray(a))
-        levels = a.filter((v) => Number.isFinite(v) && v > 0).slice(0, 16);
-    } catch {}
     listLevels();
     node("manualForm").onsubmit = (e) => {
       e.preventDefault();

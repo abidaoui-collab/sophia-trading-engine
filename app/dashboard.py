@@ -25,6 +25,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from .futures import PERP, SPOT
 from .pilot import BAND_GRACE, FOUR_H
 from .planner import swings
 from . import observations
@@ -112,6 +113,8 @@ def quote(p, now):
     px = p.state["last_price"]
     if p.feed:
         feed = p.feed.snapshot()
+        if p.state.get('instrument') == PERP and not p.synchronized(now):
+            return None
         if feed["stale"] or not feed["connected"]:
             return None
         px = feed["last_price"]
@@ -230,19 +233,31 @@ def dashboard_router(get_pilot):
             )
             # Date the snapshot and test freshness after potentially slow database reads.
             now = p.clock()
-            mark = quote(p, now)
+            with p.feed.lock if p.feed else nullcontext():
+                mark = quote(p, now)
+                instrument = p.state.get('instrument') or SPOT
+                live = p.feed.snapshot() if p.feed and instrument == PERP and mark is not None else {}
+            valuation = live.get('exchange_mark') if instrument == PERP else mark
             unrealized = (
-                (mark - pos["entry_price"])
+                (valuation - pos["entry_price"])
                 * pos["quantity"]
                 * (1 if pos["side"] == "LONG" else -1)
-                if pos and mark
+                if pos and valuation
                 else None
                 if pos
                 else 0
             )
+            forming = live.get('forming')
+            series = chart(candles + ([forming] if forming else []))
+            provisional = dict(series.pop(), forming=True) if forming else None
+            trial = evaluate(candles+[forming], detail=True) if forming else None
+            for trade in (pos, pending):
+                if trade:
+                    trade['instrument'] = e.trade_instrument(trade)
             gates = evaluate(candles, detail=True)
             for row in journal:
                 row["approved_plan"] = e.position_plan(row)
+                row['instrument'] = e.trade_instrument(row)
                 row.pop("order_signal")
             return JSONResponse(
                 {
@@ -253,7 +268,11 @@ def dashboard_router(get_pilot):
                     "last_price": p.state["last_price"],
                     "as_of": now,
                     "fresh": mark is not None,
-                    "series": chart(candles),
+                    'instrument': instrument, 'migration': p.state.get('migration'),
+                    'valid_until': live.get('valid_until'),
+                    'last_trade': mark, 'exchange_mark': live.get('exchange_mark'), 'forming': provisional,
+                    'provisional_gates': trial['checks'] if trial else {},
+                    'series': series,
                     "swings": swings(candles, now),
                     "fee_rate": e.cfg.fee_rate,
                     "net_live": e.net_at(pos, mark) if pos and mark else None,
@@ -410,10 +429,19 @@ def dashboard_router(get_pilot):
                     upper if body.side == "LONG" else lower,
                     now,
                 )
+                approved['instrument'] = e.instrument
+                if e.instrument == PERP:
+                    approved['feed_generation'] = p.feed.generation
                 approved["candle"] = closed[-1]["open_ts"]
             except ValueError as exc:
                 raise HTTPException(422, str(exc))
             blockers = []
+            if e.instrument == PERP:
+                live_mark = p.feed.snapshot()['exchange_mark']
+                if not live_mark or (live_mark-approved['liquidation'])*(1 if body.side=='LONG' else -1) <= approved['high']*approved['stop_buffer']:
+                    blockers.append('Exchange mark too close to estimated liquidation')
+            if not e.entries_enabled:
+                blockers.append('Instrument migration pending')
             if role != "operator":
                 blockers.append("Viewer access")
             non_resting = body.order_type == "LIMIT" and (
@@ -424,7 +452,7 @@ def dashboard_router(get_pilot):
                 bound = "below" if body.side == "LONG" else "above"
                 blockers.append(
                     f"{body.side} limit {body.entry} must be at or {bound} "
-                    f"the server mark of {mark} USDT."
+                    f"the server {'last trade' if e.instrument == PERP else 'mark'} of {mark} USDT."
                 )
             if e.open_position() or e.pending_order():
                 blockers.append("Book occupied")
@@ -473,6 +501,10 @@ def dashboard_router(get_pilot):
                     raise ValueError(
                         "Quote or band reference changed or stale; review again."
                     )
+                if plan['instrument'] == PERP:
+                    if p.state.get('instrument') != PERP or plan['feed_generation'] != p.feed.generation:
+                        raise ValueError('Futures stream reconnected; review again.')
+                    return plan, mark, now, p.feed.snapshot()['exchange_mark']
                 return plan, mark, now
 
             try:
@@ -514,6 +546,8 @@ def dashboard_router(get_pilot):
             mark = quote(p, now)
             if mark is None:
                 raise HTTPException(409, "Fresh market data required")
+            if not e.entries_enabled:
+                raise HTTPException(409, 'Instrument migration pending')
             price = body.limit_price
             if (body.side == "LONG" and price > mark) or (
                 body.side == "SHORT" and price < mark

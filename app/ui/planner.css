@@ -1,3 +1,34 @@
+.bar-pair:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+.bar-pair article {
+  background: #101e31;
+  border: 1px solid #30445c;
+  border-radius: 6px;
+  padding: 10px;
+}
+.bar-pair .bar-title {
+  display: flex;
+  justify-content: space-between;
+  color: #acc5df;
+  font:
+    600 11px ui-monospace,
+    monospace;
+}
+.bar-pair article:first-child .bar-title {
+  color: #58dbc5;
+}
+.bar-pair p {
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+  white-space: pre-line;
+  margin: 6px 0 0;
+  color: #dbe4eb;
+}
 h1 em {
   font:
     600 0.48em ui-monospace,

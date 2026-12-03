@@ -106,7 +106,7 @@ class Pilot:
         closes = [c["close"] for c in candles]
         up, _, lo = bands(closes)
         last = candles[-1]["open_ts"]
-        if str(last) != self.engine.get_meta("last_candle_eval"):   # once per closed 4H candle, survives restarts
+        if self.engine.entries_enabled and str(last) != self.engine.get_meta("last_candle_eval"):   # once per closed 4H candle, survives restarts
             res = on_closed_4h(self.engine, SYMBOL, candles, now)
             self.engine.set_meta("last_candle_eval", last)
             self.state["last_signal"] = res
