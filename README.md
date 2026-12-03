@@ -1,5 +1,7 @@
 # Sophia paper trading engine
 
+**Windows Docker evaluation:** [start the standalone local V12.2 paper desk](windows/README.md). Use those instructions, not the historical Railway deployment instructions below. Do not merge or deploy this branch to evaluate it.
+
 Current release: [V12 workstation, paper risk model, observation coverage and master backlog](V12.md). Earlier sections below describe their respective releases.
 
 ## Sophia Cloud v0.5 — private read-only journal API (historical)
