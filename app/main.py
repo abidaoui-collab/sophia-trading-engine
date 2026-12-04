@@ -25,10 +25,9 @@ async def lifespan(app: FastAPI):
         if not os.getenv('SOPHIA_DATABASE_URL', '').startswith(('postgresql://', 'postgres://')):
             raise RuntimeError('Paper pilot requires persistent Postgres storage')
         import threading
-        from .pilot import Pilot
-        from .feed import FeedCore
-        feed = FeedCore(stale_after=float(os.getenv('SOPHIA_FEED_STALE_SECONDS', '15'))) if os.getenv('SOPHIA_FEED_MODE', 'ws') == 'ws' else None
-        PILOT = Pilot(os.getenv('SOPHIA_DATABASE_URL', ''), os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'), feed=feed)
+        from .alignment import AlignedPilot
+        PILOT = AlignedPilot(os.environ['SOPHIA_DATABASE_URL'], os.getenv('SOPHIA_PILOT_SCHEMA', 'sophia_pilot'),
+                             stale_after=float(os.getenv('SOPHIA_FEED_STALE_SECONDS', '15')))
         threading.Thread(target=PILOT.run, daemon=True, name='paper-pilot').start()
         if os.getenv('SOPHIA_ACCEPTANCE', '') == 'run':
             def _accept():
@@ -108,7 +107,7 @@ def health():
     return {'status': 'ok', 'engine_mode': MODE, 'paper_orders_enabled': PILOT is not None,
             'real_orders_enabled': False, 'stop_manager_enabled': PILOT is not None,
             'acceptance': ({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a in ('passed', 'total', 'schema')}) for k, v in ACCEPTANCE.items()} if ACCEPTANCE else None),
-            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'ticks', 'recovered', 'feed_mode', 'feed')} if ps else None),
+            'pilot': ({k: ps.get(k) for k in ('state', 'last_tick_at', 'last_price', 'ticks', 'recovered', 'feed_mode', 'feed', 'instrument', 'requested_instrument', 'migration', 'bb_ref_candle_open')} if ps else None),
             'utc': datetime.now(timezone.utc).isoformat()}
 
 @app.get('/api/engine/status')
@@ -131,7 +130,7 @@ def journal(authorization: str | None = Header(default=None)):
         rejected = cur.fetchone()[0]
     fields = ('id','side','status','created_at','filled_at','closed_at','fill_price',
               'close_price','limit_price','quantity','pnl','exit_reason','research_tag')
-    trades = [{k: p.get(k) for k in fields} | {'id': row_id} for row_id,p in records]
+    trades = [{k: p.get(k) for k in fields} | {'id': row_id, 'instrument': p.get('instrument') or 'Legacy archive (instrument not recorded)'} for row_id,p in records]
     return {'source': 'supabase_live_read_only', 'as_of': datetime.now(timezone.utc).isoformat(),
             'count': len(trades), 'rejected_attempts': rejected, 'trades': trades,
             'audit_note': 'Trade #17 invalid simulated fill remains in original P&L'}

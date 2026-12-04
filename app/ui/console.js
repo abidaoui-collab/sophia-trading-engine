@@ -42,6 +42,51 @@ function fields(id, rows, empty) {
   }
   el.append(dl);
 }
+let received = 0;
+function displayBars() {
+  return state?.forming
+    ? [...state.series, state.forming]
+    : state?.series || [];
+}
+function barReading(b) {
+  if (!b) return "Awaiting synchronized candles";
+  const f = (v) => (Number.isFinite(v) ? v.toFixed(2) : "—");
+  return `${utc(b.open_ts)} UTC open\nO ${f(b.open)}  H ${f(b.high)}  L ${f(b.low)}  C ${f(b.close)}\nRSI ${f(b.rsi)}  ·  RSI-SMA ${f(b.avg)}\nBB ${[b.lower, b.middle, b.upper].map(f).join(" / ")}  ·  SMA99 ${f(b.sma)}`;
+}
+function countdown() {
+  const b = state?.forming;
+  const sec = b
+    ? Math.ceil(
+        b.open_ts + 14400 - state.as_of - (performance.now() - received) / 1000,
+      )
+    : 0;
+  text(
+    "barClock",
+    sec > 0
+      ? new Date(sec * 1000).toISOString().slice(11, 19)
+      : "Awaiting close",
+  );
+}
+setInterval(() => {
+  const b = state?.forming;
+  if (
+    b &&
+    state.as_of + (performance.now() - received) / 1000 >=
+      Math.min(b.open_ts + 14400, state.valid_until ?? Infinity)
+  ) {
+    render({
+      ...state,
+      forming: null,
+      provisional_gates: {},
+      fresh: false,
+      exchange_mark: null,
+      mark: null,
+      unrealized: null,
+      net_live: null,
+      migration: "Awaiting synchronized exchange update",
+    });
+  } else countdown();
+}, 500);
 function readiness() {
   const gates = state?.gates[side];
   text("score", gates ? Object.values(gates).filter(Boolean).length : "—");
@@ -53,6 +98,8 @@ function readiness() {
       v = document.createElement("span");
     li.textContent = key;
     v.textContent = ok ? "✓ PASS" : ok === false ? "— WAIT" : "—";
+    const trial = state?.provisional_gates?.[side];
+    if (trial) v.textContent += ` · live ${trial[key] ? "PASS" : "WAIT"}`;
     if (ok) v.className = "good";
     li.append(v);
     $("gates").append(li);
@@ -82,7 +129,7 @@ $("rsiOut").onclick = () => zoomRsi(4 / 3);
 $("rsiReset").onclick = () => setRsiScale(50, 100);
 $("rsiFit").onclick = () => {
   const values = planner
-    .windowBars(state?.series || [])
+    .windowBars(displayBars())
     .flatMap((b) => [b.rsi, b.avg])
     .filter(Number.isFinite);
   if (!values.length) return;
@@ -180,6 +227,10 @@ function draw(id, data, osc = false) {
   c.beginPath();
   c.rect(0, 0, plot, h);
   c.clip();
+  if (data.at(-1)?.forming) {
+    c.fillStyle = "rgba(53,227,199,.15)";
+    c.fillRect(plot - step, 0, step, h);
+  }
   if (!osc) {
     for (let i = 0; i < data.length; i++) {
       const d = data[i],
@@ -224,7 +275,7 @@ function draw(id, data, osc = false) {
   planner.overlays(c, data, osc, plot, h, x, y, lo, hi);
 }
 function charts() {
-  const d = planner.windowBars(state?.series || []);
+  const d = planner.windowBars(displayBars());
   planner.readout(d);
   draw("priceChart", d);
   draw("rsiChart", d, true);
@@ -281,6 +332,23 @@ function availability() {
 }
 function render(s) {
   state = s;
+  received = performance.now();
+  text("instrumentName", s.instrument || "ETH / USDT");
+  text(
+    "marketSource",
+    [
+      s.migration,
+      s.instrument === "BINANCE:ETHUSDT.P"
+        ? `Last contract trade ${money(s.mark)} · exchange risk mark ${money(s.exchange_mark)}`
+        : "Spot trade price",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
+  $("barPair").hidden = s.instrument !== "BINANCE:ETHUSDT.P";
+  text("liveBar", barReading(s.forming));
+  text("closedBar", barReading(s.series.at(-1)));
+  countdown();
   const p = s.position,
     o = s.pending;
   $("livePath").hidden = !p;
@@ -293,7 +361,7 @@ function render(s) {
     "warning",
     s.fresh
       ? ""
-      : "No fresh pilot mark. Trading is locked; charts show the last completed candles.",
+      : "No fresh price. Trading is locked; charts show the last completed candles.",
   );
   for (const k of ["equity", "realized", "unrealized"]) {
     text(k, money(s[k]));
@@ -371,7 +439,7 @@ function render(s) {
   for (const r of s.journal) {
     const tr = row([
       riyadh(r.closed_ts),
-      r.side,
+      r.side + " · " + r.instrument,
       money(r.entry_price),
       money(r.exit_price),
       money(r.net_pnl),
@@ -412,6 +480,14 @@ async function refresh() {
         : err.message.startsWith("Dashboard returned HTTP")
           ? err.message
           : "Dashboard refresh failed";
+    if (state) {
+      state.forming = null;
+      state.provisional_gates = {};
+      text("liveBar", "Feed unavailable");
+      text("marketSource", `${state.instrument} · stale`);
+      readiness();
+      charts();
+    }
     planner.offline(`${msg} · review locked.`);
     $("cancelPending").disabled = true;
     text("mark", "—");
@@ -572,7 +648,7 @@ $("close").onclick = () => {
     !busy &&
     id &&
     confirm(
-      `Close paper position ${id} at the fresh pilot mark? This records a trade and starts the cooldown.`,
+      `Close paper position ${id} at the fresh last trade? This records a trade and starts the cooldown.`,
     )
   )
     action(`/dashboard/positions/${id}/close`, {});

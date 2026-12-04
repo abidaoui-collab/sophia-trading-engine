@@ -11,7 +11,8 @@ from dataclasses import dataclass
 
 from . import observations
 from .store import Store
-from .trade import check_stop, liquidation
+from .futures import PERP, SPOT, number
+from .trade import MAINTENANCE, check_stop, liquidation
 
 REAL_ORDERS_ENABLED = False  # hard-coded; there is no code path that places a real order
 
@@ -66,6 +67,8 @@ def request_id(symbol, side, candle_open_ts):
 class Engine:
     def __init__(self, target, cfg=Config(), schema="sophia_pilot"):
         self.cfg = cfg
+        self.instrument, self.entries_enabled = SPOT, True
+        self.entry_feed_ready = None
         self.s = Store(target, schema)
         self.s.ddl(SCHEMA)
         self.s.ddl(observations.SCHEMA)
@@ -106,6 +109,33 @@ class Engine:
     def set_meta(self, k, v):
         self.s.x("insert into meta(k,v) values(?,?) on conflict(k) do update set v=excluded.v", (k, str(v)))
 
+    @staticmethod
+    def trade_instrument(row):
+        data = json.loads(row.get('order_signal') or row.get('signal') or '{}')
+        return data.get('instrument') or (data.get('approved_plan') or {}).get('instrument') or SPOT
+
+    def activate_futures(self, ready=None):
+        """Caller verified all futures feeds. Never revalue or migrate an occupied spot book."""
+        self.s.begin()
+        try:
+            slot = self.open_position() or self.pending_order()
+            if (slot and self.trade_instrument(slot) != PERP) or (ready and not ready()):
+                self.s.commit()
+                return False
+            self.set_meta('instrument', PERP)
+            self.s.commit()
+            self.instrument, self.entries_enabled = PERP, True
+            return True
+        except Exception:
+            self.s.rollback()
+            raise
+
+    def check_market(self, entry=False):
+        if self.instrument != (self.get_meta('instrument') or SPOT) or (entry and not self.entries_enabled):
+            raise ValueError('Instrument changed or migration pending; no new entry.')
+        if entry and self.entry_feed_ready and not self.entry_feed_ready():
+            raise ValueError('Futures market data stale after acquiring the book lock.')
+
     # -- order intake
     def submit(self, client_request_id, side, limit_price, stop, now, expiry_minutes=None, signal=None):
         """Idempotent: an existing client_request_id returns the stored order unchanged."""
@@ -118,6 +148,8 @@ class Engine:
             if row:
                 self.s.commit()
                 return {"order_id": row["id"], "status": row["status"], "idempotent": True}
+            self.check_market(entry=True)
+            signal = dict(signal or {}, instrument=self.instrument)
             eq = self.equity()
             ok = (stop < limit_price) if side == "LONG" else (stop > limit_price)
             if not ok or limit_price <= 0 or stop <= 0:
@@ -159,7 +191,12 @@ class Engine:
             if old:
                 self.s.commit()
                 return dict(order_id=old["id"], status=old["status"], idempotent=True)
-            plan, mark, now = validate()
+            values = validate()
+            plan, mark, now = values[:3]  # executable last trade, not the exchange risk mark
+            self.check_market(entry=True)
+            if plan.get('instrument', SPOT) != self.instrument:
+                raise ValueError('Reviewed instrument changed.')
+            risk_mark = number(values[3]) if self.instrument == PERP else mark
             eq = self.equity()
             if (
                 self.open_position()
@@ -187,7 +224,9 @@ class Engine:
                 if lev not in (1, 2, 3) or not 5 <= allocation <= 100:
                     raise ValueError('Invalid paper margin terms.')
                 cap = eq * allocation / 100 * lev
-                check_stop(price, stop, side, lev, plan['fee'], plan['maintenance'], plan['stop_buffer'])
+                threshold = check_stop(price, stop, side, lev, plan['fee'], plan['maintenance'], plan['stop_buffer'])
+                if self.instrument == PERP and (risk_mark-threshold)*(1 if side=='LONG' else -1) <= price*plan['stop_buffer']:
+                    raise ValueError('Exchange mark too close to estimated liquidation.')
             if not (
                 0 < qty * price <= cap + 1e-9
                 and 0
@@ -219,7 +258,7 @@ class Engine:
                     now,
                     plan["band"] if side == "LONG" else None,
                     plan["band"] if side == "SHORT" else None,
-                    {"closed": 0, "stop_moved": 0},
+                    {"closed": 0, "stop_moved": 0}, risk_mark,
                 )
             else:
                 self._event(now, "ORDER_PENDING", oid, qty=qty, risk=risk)
@@ -259,23 +298,30 @@ class Engine:
         return {"order_id": oid, "status": "REJECTED", "reason": reason}
 
     # -- monitoring: one tick = expiry, fill, then the position monitor on the SAME price
-    def tick(self, price, now, upper_band=None, lower_band=None):
+    def tick(self, price, now, upper_band=None, lower_band=None, *, risk_mark=None, mark_only=False):
         out = {"expired": 0, "filled": 0, "closed": 0, "stop_moved": 0}
         self.s.begin()
         try:
+            self.check_market()
+            if self.instrument == PERP:
+                risk_mark = number(risk_mark)
             if self.get_meta('gap_order'):
                 self.s.x("delete from meta where k='gap_order'")
             o = self.pending_order()
-            if o:
+            if o and self.trade_instrument(o) != self.instrument:
+                raise ValueError('Pending instrument mismatch')
+            if o and now >= o['created_ts']:
                 if now >= o["expires_ts"]:
                     self.s.x("update orders set status='EXPIRED' where id=?", (o["id"],))
                     self._event(now, "ORDER_EXPIRED", o["id"], reason='Pending lifetime elapsed', net=0); out["expired"] += 1
-                elif (price <= o["limit_price"]) if o["side"] == "LONG" else (price >= o["limit_price"]):
+                elif not mark_only and ((price <= o['limit_price']) if o['side'] == 'LONG' else (price >= o['limit_price'])):
                     self._fill(o, now)
                     out["filled"] += 1
             p = self.open_position()
-            if p:
-                self._monitor(p, price, now, upper_band, lower_band, out)
+            if p and now >= p['opened_ts']:
+                if self.trade_instrument(p) != self.instrument:
+                    raise ValueError('Position instrument mismatch')
+                self._monitor(p, price, now, upper_band, lower_band, out, risk_mark, mark_only)
             self.s.commit()
         except Exception:
             self.s.rollback()
@@ -324,6 +370,9 @@ class Engine:
             if not p:
                 raise LookupError('Position not found')
             if p['status'] == 'OPEN':
+                self.check_market()
+                if self.trade_instrument(p) != self.instrument:
+                    raise ValueError('Position instrument mismatch')
                 observations.observe(self,p,price,now)
                 self._close(p, price, now, 'EMERGENCY_CLOSE', {'closed': 0})
             self.s.commit()
@@ -332,15 +381,20 @@ class Engine:
             self.s.rollback()
             raise
 
-    def _monitor(self, p, price, now, upper, lower, out):
-        observations.observe(self,p,price,now)
+    def _monitor(self, p, price, now, upper, lower, out, risk_mark=None, mark_only=False):
+        if not mark_only:
+            observations.observe(self,p,price,now)
         c, long = self.cfg, p["side"] == "LONG"
         stop = p["current_stop"]
         plan = self.position_plan(p)
-        if plan and plan.get('version') == 2:
-            liq = liquidation(p['entry_price'], p['side'], plan['leverage'], plan['fee'], plan['maintenance'])
-            if (price <= liq if long else price >= liq):
-                return self._close(p, price, now, 'PAPER_LIQUIDATION', out)
+        if self.instrument == PERP or (plan and plan.get('version') == 2):
+            terms = plan or {}
+            liq = liquidation(p['entry_price'], p['side'], terms.get('leverage',1), terms.get('fee',c.fee_rate), terms.get('maintenance',MAINTENANCE))
+            risk = price if self.instrument == SPOT else number(risk_mark)
+            if (risk <= liq if long else risk >= liq):
+                return self._close(p, risk, now, 'PAPER_LIQUIDATION', out)
+        if mark_only:
+            return
         if (price <= stop) if long else (price >= stop):
             return self._close(p, price, now, "STOP", out)
         if plan and plan['exit_mode']=='FIXED':
@@ -391,9 +445,9 @@ class Engine:
         plan = self.position_plan(p)
         fees = (p["entry_price"] + price) * p["quantity"] * (plan['fee'] if plan else self.cfg.fee_rate)
         net = gross - fees
-        if plan and plan.get('version') == 2:
+        if (plan and plan.get('version') == 2) or self.instrument == PERP:
             # Paper isolated collateral is the maximum debit, including gap fills.
-            net = max(self.net_at(p,price), -p['entry_price'] * p['quantity'] / plan['leverage'])
+            net = max(self.net_at(p,price), -p['entry_price'] * p['quantity'] / (plan or {}).get('leverage', 1))
         reason = "TRAILING_STOP" if reason == "STOP" and p["current_stop"] != p["initial_stop"] else reason
         self.s.x("update positions set status='CLOSED',closed_ts=?,exit_price=?,exit_reason=?,"
                  "gross_pnl=?,fees=?,net_pnl=? where id=?", (now, price, reason, gross, fees, net, p["id"]))
@@ -405,7 +459,11 @@ class Engine:
         out["closed"] += 1
 
     def journal(self):
-        return self.s.all(
-            "select p.id,p.side,p.entry_price,p.exit_price,p.quantity,p.initial_stop,p.current_stop,p.trail_stage,"
+        rows = self.s.all(
+            "select o.signal,p.id,p.side,p.entry_price,p.exit_price,p.quantity,p.initial_stop,p.current_stop,p.trail_stage,"
             "p.exit_reason,p.gross_pnl,p.fees,p.net_pnl,p.opened_ts,p.closed_ts,o.client_request_id "
             "from positions p join orders o on o.id=p.order_id where p.status='CLOSED' order by p.id")
+        for row in rows:
+            row['instrument'] = self.trade_instrument(row)
+            row.pop('signal')
+        return rows

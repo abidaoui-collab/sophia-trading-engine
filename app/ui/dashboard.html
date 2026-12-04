@@ -72,8 +72,21 @@
             <span class="tag">4H</span>
           </div>
           <div class="instrument">
-            <h2>ETH <em>/ USDT</em></h2>
+            <h2 id="instrumentName">ETH <em>/ USDT</em></h2>
             <b id="mark">—</b>
+          </div>
+          <p id="marketSource" class="chart-readout"></p>
+          <div class="bar-pair" id="barPair" hidden>
+            <article>
+              <div class="bar-title">
+                FORMING · INDICATIVE <b id="barClock">—</b>
+              </div>
+              <p id="liveBar"></p>
+            </article>
+            <article>
+              <div class="bar-title">CONFIRMED · STRATEGY</div>
+              <p id="closedBar"></p>
+            </article>
           </div>
           <div class="legend">
             <i class="bb"></i>BB 20, 2 <i class="sma"></i>SMA 99
@@ -199,8 +212,11 @@
             aria-label="Local draft estimates"
           ></div>
           <p>
-            Market fills on confirmation at a fresh paper price. A resting limit
-            waits for its price or expires.
+            Market fills use the last contract trade on USD-M, not the exchange
+            mark. Funding is not booked. Liquidation is a paper estimate using a
+            fixed maintenance rate, not Binance tiers or actual fills. BB
+            trailing always references completed bands. A resting limit waits
+            for its price or expires.
           </p>
           <form id="draftForm">
             <div class="pair">
@@ -329,6 +345,9 @@
           <div class="score">
             <strong id="score">—</strong> <span>of 7 gates passed</span>
           </div>
+          <p class="chart-readout" id="gatePolicy">
+            Automatic entries require a confirmed 4H close.
+          </p>
           <ol id="gates"></ol>
           <p class="fine" id="avgRule">
             RSI-SMA threshold: unspecified; not scored.
